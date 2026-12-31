@@ -65,6 +65,8 @@ fn main() -> anyhow::Result<()> {
     let Some(receiver) = links::Receiver::start(data, incoming.as_deref())? else {
         return Ok(());
     };
+    #[cfg(target_os = "macos")]
+    let receiver = links::Receiver::start();
     let rt = Arc::new(Runtime::new()?);
     let engine = rt.block_on(async {
         if let Some(ref custom) = profile_override {
@@ -755,7 +757,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(input) = incoming {
         onboarding::open_link(&ui, &input);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _links_timer = {
         let timer = slint::Timer::default();
         timer.start(
