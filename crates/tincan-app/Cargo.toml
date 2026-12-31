@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "tincan"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
