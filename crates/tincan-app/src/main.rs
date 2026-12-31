@@ -103,15 +103,22 @@ fn main() -> anyhow::Result<()> {
     // Spawn system tray icon (with dynamic unread badge)
     let tray_ui_weak = ui_weak.clone();
     let tray_app_state = app_state.clone();
+    let tray_rt = rt.clone();
     let tray = Arc::new(TrayHandle::spawn(move |action| {
         let weak = tray_ui_weak.clone();
         let state = tray_app_state.clone();
+        let rt_show = tray_rt.clone();
         match action {
             TrayAction::ShowWindow => {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak.upgrade() {
                         state.window_visible.store(true, Ordering::Relaxed);
                         let _ = ui.show();
+                        // If a silent background update installed while hidden, show What's New once on restore.
+                        let unseen = state.settings.lock().unwrap().last_seen_version != updater::CURRENT_VERSION;
+                        if unseen && ui.get_active_modal().is_empty() {
+                            show_whats_new_modal(&ui, &weak, &rt_show);
+                        }
                     }
                 });
             }
@@ -616,7 +623,7 @@ fn main() -> anyhow::Result<()> {
                             }
                         });
                         show_toast(&weak, &rt_bg, format!("Updating TinCan to {}…", info.version));
-                        if let Err(err) = updater::download_and_install(&info).await {
+                        if let Err(err) = updater::download_and_install(&info, false).await {
                             let msg = format!("Update failed: {}", err);
                             let weak3 = weak.clone();
                             let msg2 = msg.clone();
@@ -646,10 +653,34 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Open & dismiss "What's New" release notes modal
+    {
+        let ui_weak = ui_weak.clone();
+        let rt = rt.clone();
+        ui.on_open_whats_new(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                show_whats_new_modal(&ui, &ui_weak, &rt);
+            }
+        });
+    }
+    {
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        ui.on_dismiss_whats_new(move || {
+            let updated = {
+                let mut guard = app_state.settings.lock().unwrap();
+                guard.last_seen_version = updater::CURRENT_VERSION.to_string();
+                guard.clone()
+            };
+            let _ = engine.save_settings(&updated);
+        });
+    }
+
     // Background network health check + automatic GitHub release updater (polls on startup & every 30 min)
     {
         let weak = ui_weak.clone();
         let rt_bg = rt.clone();
+        let bg_state = app_state.clone();
         rt.spawn(async move {
             // Check ShieldsUp / firewall status right away
             let health = detect_network_health().await;
@@ -672,6 +703,7 @@ fn main() -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(8)).await;
             loop {
                 if let Ok(updater::UpdateCheck::Available(info)) = updater::check_for_update().await {
+                    let was_hidden = !bg_state.window_visible.load(Ordering::Relaxed);
                     let ver = info.version.clone();
                     let weak_u = weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
@@ -681,8 +713,10 @@ fn main() -> anyhow::Result<()> {
                             );
                         }
                     });
-                    show_toast(&weak, &rt_bg, format!("Updating TinCan to {}…", info.version));
-                    if let Err(err) = updater::download_and_install(&info).await {
+                    if !was_hidden {
+                        show_toast(&weak, &rt_bg, format!("Updating TinCan to {}…", info.version));
+                    }
+                    if let Err(err) = updater::download_and_install(&info, was_hidden).await {
                         tracing::warn!("Auto-update to {} failed: {}", info.version, err);
                     }
                 }
@@ -825,7 +859,10 @@ fn main() -> anyhow::Result<()> {
                   desktop_notifications,
                   notification_previews,
                   dark_mode| {
-                let current_zoom = app_state.settings.lock().unwrap().zoom_percent;
+                let (current_zoom, last_seen) = {
+                    let g = app_state.settings.lock().unwrap();
+                    (g.zoom_percent, g.last_seen_version.clone())
+                };
                 let updated = AppSettings {
                     close_to_tray,
                     tray_unread_badge,
@@ -833,6 +870,7 @@ fn main() -> anyhow::Result<()> {
                     notification_previews,
                     dark_mode,
                     zoom_percent: current_zoom,
+                    last_seen_version: last_seen,
                 };
                 *app_state.settings.lock().unwrap() = updated.clone();
                 if let Err(err) = engine.save_settings(&updated) {
@@ -963,11 +1001,13 @@ fn main() -> anyhow::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _links_timer = {
         let timer = slint::Timer::default();
+        let links_weak = ui_weak.clone();
+        let links_state = app_state.clone();
         timer.start(
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(300),
             move || {
-                if let Some(ui) = ui_weak.upgrade() {
+                if let Some(ui) = links_weak.upgrade() {
                     if ui.get_flow_busy() {
                         return;
                     }
@@ -977,7 +1017,7 @@ fn main() -> anyhow::Result<()> {
                         if ui.window().is_minimized() {
                             ui.window().set_minimized(false);
                         }
-                        app_state.window_visible.store(true, Ordering::Relaxed);
+                        links_state.window_visible.store(true, Ordering::Relaxed);
                         if !input.is_empty()
                             && input.as_str() != ui.get_join_invite_input().as_str()
                         {
@@ -991,9 +1031,58 @@ fn main() -> anyhow::Result<()> {
     };
 
     // Run Slint event loop (stays alive when hidden to tray until explicitly quit!)
-    ui.show()?;
+    let start_hidden = std::env::args().any(|a| a == "--start-hidden");
+    let has_tray = tray.as_ref().as_ref().is_some_and(TrayHandle::is_available);
+    if start_hidden && has_tray {
+        app_state.window_visible.store(false, Ordering::Relaxed);
+    } else {
+        // Show "What's New" once per version when launching visibly (skip if first-time welcome modal is active).
+        let unseen = initial_settings.last_seen_version != updater::CURRENT_VERSION;
+        if unseen && ui.get_active_modal().is_empty() && !demo_mode {
+            show_whats_new_modal(&ui, &ui_weak, &rt);
+        }
+        ui.show()?;
+    }
     slint::run_event_loop_until_quit()?;
     Ok(())
+}
+
+fn show_whats_new_modal(ui: &MainWindow, ui_weak: &Weak<MainWindow>, rt: &Arc<Runtime>) {
+    let fallback_blocks: Vec<MdBlockItem> =
+        markdown::parse_markdown_blocks(updater::fallback_release_notes())
+            .into_iter()
+            .map(|b| MdBlockItem {
+                kind: b.kind.into(),
+                text: b.text.into(),
+                bold: b.bold,
+                italic: b.italic,
+            })
+            .collect();
+    ui.set_whats_new_blocks(ModelRc::from(Rc::new(VecModel::from(fallback_blocks))));
+    ui.set_active_modal("whats_new".into());
+
+    let weak = ui_weak.clone();
+    rt.spawn(async move {
+        let notes = updater::fetch_current_release_notes().await;
+        let blocks: Vec<(String, String, bool, bool)> = markdown::parse_markdown_blocks(&notes)
+            .into_iter()
+            .map(|b| (b.kind, b.text, b.bold, b.italic))
+            .collect();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                let items: Vec<MdBlockItem> = blocks
+                    .into_iter()
+                    .map(|(kind, text, bold, italic)| MdBlockItem {
+                        kind: kind.into(),
+                        text: text.into(),
+                        bold,
+                        italic,
+                    })
+                    .collect();
+                ui.set_whats_new_blocks(ModelRc::from(Rc::new(VecModel::from(items))));
+            }
+        });
+    });
 }
 
 fn parse_profile_arg() -> Option<String> {

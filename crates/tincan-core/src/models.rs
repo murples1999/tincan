@@ -21,6 +21,8 @@ pub struct AppSettings {
     pub notification_previews: bool,
     pub dark_mode: bool,
     pub zoom_percent: u32,
+    #[serde(default)]
+    pub last_seen_version: String,
 }
 
 impl Default for AppSettings {
@@ -32,6 +34,7 @@ impl Default for AppSettings {
             notification_previews: true,
             dark_mode: true,
             zoom_percent: 100,
+            last_seen_version: String::new(),
         }
     }
 }

@@ -23,11 +23,44 @@ pub enum UpdateCheck {
 struct GithubRelease {
     tag_name: String,
     #[serde(default)]
+    body: String,
+    #[serde(default)]
     draft: bool,
     #[serde(default)]
     prerelease: bool,
     #[serde(default)]
     assets: Vec<GithubAsset>,
+}
+
+/// Built-in fallback release notes for the current version (used instantly before or without network).
+pub fn fallback_release_notes() -> &'static str {
+    "### Silent Background Auto-Updates\n- TinCan now stays hidden in the system tray if an automatic update installs while minimized — no unexpected window pop-ups on Windows, macOS, or Linux.\n\n### What's New Screen\n- Displays the latest release notes once after each update (and stays dismissed until the next version). You can also reopen it anytime in Settings → Network.\n\n### Recent Improvements\n- Windows notifications now show **TinCan** instead of Windows PowerShell.\n- Auto-detected system monospace font for code blocks and ASCII art, plus live monospace preview while typing."
+}
+
+/// Fetches the release notes markdown for the currently running version from GitHub Releases.
+pub async fn fetch_current_release_notes() -> String {
+    let url = format!(
+        "https://api.github.com/repos/{}/{}/releases/tags/v{}",
+        REPO_OWNER, REPO_NAME, CURRENT_VERSION
+    );
+    if let Ok(client) = http_client() {
+        if let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(rel) = resp.json::<GithubRelease>().await {
+                    let trimmed = rel.body.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    fallback_release_notes().to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,7 +162,7 @@ pub async fn check_for_update() -> Result<UpdateCheck> {
     }))
 }
 
-pub async fn download_and_install(update: &AvailableUpdate) -> Result<()> {
+pub async fn download_and_install(update: &AvailableUpdate, start_hidden: bool) -> Result<()> {
     let client = http_client()?;
     let resp = client
         .get(&update.download_url)
@@ -146,24 +179,24 @@ pub async fn download_and_install(update: &AvailableUpdate) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        install_linux(&bytes, &tmp_dir)?;
+        install_linux(&bytes, &tmp_dir, start_hidden)?;
     }
 
     #[cfg(target_os = "windows")]
     {
-        install_windows(&bytes, &tmp_dir)?;
+        install_windows(&bytes, &tmp_dir, start_hidden)?;
     }
 
     #[cfg(target_os = "macos")]
     {
-        install_macos(&bytes, &tmp_dir)?;
+        install_macos(&bytes, &tmp_dir, start_hidden)?;
     }
 
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn install_linux(tar_gz_bytes: &[u8], tmp_dir: &std::path::Path) -> Result<()> {
+fn install_linux(tar_gz_bytes: &[u8], tmp_dir: &std::path::Path, start_hidden: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let gz = flate2::read::GzDecoder::new(tar_gz_bytes);
@@ -188,24 +221,30 @@ fn install_linux(tar_gz_bytes: &[u8], tmp_dir: &std::path::Path) -> Result<()> {
     std::fs::rename(&staged, &current_exe).context("Replace binary with updated version")?;
     let _ = std::fs::remove_dir_all(tmp_dir);
 
-    let _ = std::process::Command::new(&current_exe).spawn();
+    let mut cmd = std::process::Command::new(&current_exe);
+    if start_hidden {
+        cmd.arg("--start-hidden");
+    }
+    let _ = cmd.spawn();
     std::process::exit(0);
 }
 
 #[cfg(target_os = "windows")]
-fn install_windows(exe_bytes: &[u8], tmp_dir: &std::path::Path) -> Result<()> {
+fn install_windows(exe_bytes: &[u8], tmp_dir: &std::path::Path, start_hidden: bool) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
     let current_exe = std::env::current_exe().context("Locate current executable")?;
     let staged = tmp_dir.join("TinCan.new.exe");
     std::fs::write(&staged, exe_bytes).context("Write updated Windows executable")?;
 
+    let extra_arg = if start_hidden { " --start-hidden" } else { "" };
     let script = tmp_dir.join("apply-update.cmd");
     let script_body = format!(
-        "@echo off\r\nping 127.0.0.1 -n 3 > nul\r\nmove /Y \"{}\" \"{}\"\r\nstart \"\" \"{}\"\r\nrmdir /S /Q \"{}\"\r\n",
+        "@echo off\r\nping 127.0.0.1 -n 3 > nul\r\nmove /Y \"{}\" \"{}\"\r\nstart \"\" \"{}\"{}\r\nrmdir /S /Q \"{}\"\r\n",
         staged.display(),
         current_exe.display(),
         current_exe.display(),
+        extra_arg,
         tmp_dir.display(),
     );
     std::fs::write(&script, script_body)?;
@@ -220,7 +259,7 @@ fn install_windows(exe_bytes: &[u8], tmp_dir: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn install_macos(dmg_bytes: &[u8], tmp_dir: &std::path::Path) -> Result<()> {
+fn install_macos(dmg_bytes: &[u8], tmp_dir: &std::path::Path, start_hidden: bool) -> Result<()> {
     let dmg_path = tmp_dir.join("TinCan.dmg");
     let mount_dir = tmp_dir.join("mnt");
     std::fs::write(&dmg_path, dmg_bytes).context("Write macOS DMG")?;
@@ -242,7 +281,6 @@ fn install_macos(dmg_bytes: &[u8], tmp_dir: &std::path::Path) -> Result<()> {
     }
 
     let current_exe = std::env::current_exe().context("Locate current executable")?;
-    // Typical path: /Applications/TinCan.app/Contents/MacOS/tincan
     let target_app = current_exe
         .ancestors()
         .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
@@ -257,12 +295,18 @@ fn install_macos(dmg_bytes: &[u8], tmp_dir: &std::path::Path) -> Result<()> {
         return Err(anyhow!("TinCan.app not found inside update DMG"));
     }
 
+    let extra_args = if start_hidden {
+        " --args --start-hidden"
+    } else {
+        ""
+    };
     let script = format!(
-        "sleep 1; rm -rf \"{dst}\" && cp -R \"{src}\" \"{dst}\" && hdiutil detach \"{mnt}\" -quiet; rm -rf \"{tmp}\"; open -n \"{dst}\"",
+        "sleep 1; rm -rf \"{dst}\" && cp -R \"{src}\" \"{dst}\" && hdiutil detach \"{mnt}\" -quiet; rm -rf \"{tmp}\"; open -n \"{dst}\"{extra}",
         dst = target_app.display(),
         src = src_app.display(),
         mnt = mount_dir.display(),
         tmp = tmp_dir.display(),
+        extra = extra_args,
     );
     std::process::Command::new("/bin/sh")
         .args(["-c", &script])

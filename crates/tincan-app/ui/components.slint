@@ -510,7 +510,7 @@ component FileCard inherits VerticalLayout {
     }
 }
 
-component MarkdownBlock inherits Rectangle {
+export component MarkdownBlock inherits Rectangle {
     in property <MdBlockItem> block;
     private property <bool> code: block.kind == "code";
     private property <bool> quote: block.kind == "quote";

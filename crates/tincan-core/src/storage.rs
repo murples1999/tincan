@@ -113,13 +113,18 @@ impl Storage {
                 desktop_notifications INTEGER NOT NULL DEFAULT 1,
                 notification_previews INTEGER NOT NULL DEFAULT 1,
                 dark_mode INTEGER NOT NULL DEFAULT 1,
-                zoom_percent INTEGER NOT NULL DEFAULT 100
+                zoom_percent INTEGER NOT NULL DEFAULT 100,
+                last_seen_version TEXT NOT NULL DEFAULT ''
             );
             ",
         )?;
-        // Safe migration for existing databases created before zoom_percent was added.
+        // Safe migrations for existing databases.
         let _ = conn.execute(
             "ALTER TABLE settings ADD COLUMN zoom_percent INTEGER NOT NULL DEFAULT 100",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE settings ADD COLUMN last_seen_version TEXT NOT NULL DEFAULT ''",
             [],
         );
         Ok(())
@@ -195,7 +200,7 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let existing: Option<AppSettings> = conn
             .query_row(
-                "SELECT close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent FROM settings WHERE id = 1",
+                "SELECT close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent, last_seen_version FROM settings WHERE id = 1",
                 [],
                 |row| {
                     Ok(AppSettings {
@@ -205,6 +210,7 @@ impl Storage {
                         notification_previews: row.get::<_, i64>(3)? != 0,
                         dark_mode: row.get::<_, i64>(4)? != 0,
                         zoom_percent: (row.get::<_, i64>(5)? as u32).clamp(70, 160),
+                        last_seen_version: row.get::<_, String>(6).unwrap_or_default(),
                     })
                 },
             )
@@ -214,8 +220,8 @@ impl Storage {
         }
         let defaults = AppSettings::default();
         conn.execute(
-            "INSERT INTO settings (id, close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO settings (id, close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent, last_seen_version)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 defaults.close_to_tray as i64,
                 defaults.tray_unread_badge as i64,
@@ -223,6 +229,7 @@ impl Storage {
                 defaults.notification_previews as i64,
                 defaults.dark_mode as i64,
                 defaults.zoom_percent as i64,
+                defaults.last_seen_version,
             ],
         )?;
         Ok(defaults)
@@ -232,15 +239,16 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let zoom = s.zoom_percent.clamp(70, 160);
         conn.execute(
-            "INSERT INTO settings (id, close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO settings (id, close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent, last_seen_version)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
                close_to_tray = excluded.close_to_tray,
                tray_unread_badge = excluded.tray_unread_badge,
                desktop_notifications = excluded.desktop_notifications,
                notification_previews = excluded.notification_previews,
                dark_mode = excluded.dark_mode,
-               zoom_percent = excluded.zoom_percent",
+               zoom_percent = excluded.zoom_percent,
+               last_seen_version = excluded.last_seen_version",
             params![
                 s.close_to_tray as i64,
                 s.tray_unread_badge as i64,
@@ -248,6 +256,7 @@ impl Storage {
                 s.notification_previews as i64,
                 s.dark_mode as i64,
                 zoom as i64,
+                s.last_seen_version,
             ],
         )?;
         Ok(())

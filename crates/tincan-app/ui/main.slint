@@ -4,7 +4,7 @@ import { TinCanLogo, Icons, Glyph } from "icons.slint";
 import {
     ConversationItem, MdBlockItem, MessageItem, PeerItem, TailnetDeviceItem,
     Action, Button, Tool, Label, Section, Note, Rule, Field, SwitchRow,
-    Avatar, ConversationRow, Composer, MessageBubble, PeerRow
+    Avatar, ConversationRow, Composer, MarkdownBlock, MessageBubble, PeerRow
 } from "components.slint";
 
 export { Theme, ConversationItem, MdBlockItem, MessageItem, PeerItem, TailnetDeviceItem }
@@ -40,9 +40,10 @@ export component MainWindow inherits Window {
     in-out property <string> tailscale-details: "";
     in-out property <bool> network-shields-up: false;
     in-out property <bool> network-firewall-check: false;
-    in-out property <string> app-version: "0.2.1";
+    in-out property <string> app-version: "0.2.2";
     in-out property <string> update-status: "Auto-updates enabled";
     in-out property <bool> update-checking: false;
+    in-out property <[MdBlockItem]> whats-new-blocks: [];
 
     // Conversations & Active chat
     in-out property <[ConversationItem]> conversations: [];
@@ -114,6 +115,8 @@ export component MainWindow inherits Window {
     callback fix-shields-up();
     callback fix-firewall();
     callback check-for-updates();
+    callback open-whats-new();
+    callback dismiss-whats-new();
     callback connect-tailnet-device(string);
     callback request-direct-invite();
     callback request-group-invite();
@@ -210,6 +213,7 @@ export component MainWindow inherits Window {
     }
     function dismiss() {
         if (flow-busy) { return; }
+        if (active-modal == "whats_new") { dismiss-whats-new(); }
         group-add = false;
         group-code = false;
         setup-name = "";
@@ -711,6 +715,7 @@ export component MainWindow inherits Window {
                 private property <bool> group: root.active-modal == "group";
                 private property <bool> settings: root.active-modal == "settings";
                 private property <bool> network: root.active-modal == "tailscale";
+                private property <bool> whats-new: root.active-modal == "whats_new";
                 private property <bool> join: invite && root.invite-tab == 2;
                 private property <bool> share: invite && root.invite-tab == 1;
                 private property <bool> tabbed: settings;
@@ -759,6 +764,7 @@ export component MainWindow inherits Window {
                     }
                     Label {
                         text: dialog.network ? "Tailscale" : dialog.settings ? "Settings" :
+                            dialog.whats-new ? ("What’s New in v" + root.app-version) :
                             dialog.welcome ? "Welcome to TinCan" : dialog.review ? "Review invitation" :
                             dialog.waiting ? "Connect to your friend" :
                             dialog.group ? (root.group-add ? "Add to " + root.active-conversation-title : "New group") : root.group-code ? "Invite to " + root.active-conversation-title : "New chat";
@@ -816,6 +822,16 @@ export component MainWindow inherits Window {
                         padding-top: dialog.tabbed ? 22px : 2px;
                         padding-bottom: 24px;
                         spacing: 16px;
+
+                        if dialog.whats-new: VerticalLayout {
+                            spacing: 10px;
+                            Note {
+                                text: "TinCan updated to v" + root.app-version + ". Here’s what’s new:";
+                                color: Theme.secondary;
+                            }
+                            Rule {}
+                            for blk in root.whats-new-blocks: MarkdownBlock { block: blk; }
+                        }
 
                         if dialog.welcome || dialog.review: VerticalLayout {
                             spacing: 12px;
@@ -1188,8 +1204,13 @@ export component MainWindow inherits Window {
                             spacing: 12px;
                             Label { text: "Updates  ·  v" + root.app-version; }
                             HorizontalLayout {
-                                spacing: 12px;
+                                spacing: 10px;
                                 Note { text: root.update-status; horizontal-stretch: 1; }
+                                Button {
+                                    label: "What’s new";
+                                    compact: true;
+                                    clicked => { root.open-whats-new(); }
+                                }
                                 Button {
                                     label: root.update-checking ? "Checking…" : "Check for updates";
                                     enabled: !root.update-checking;
@@ -1305,6 +1326,11 @@ export component MainWindow inherits Window {
                             label: root.flow-busy ? "Connecting…" : root.group-add ? "Add people" : "Create group";
                             enabled: !root.flow-busy && (root.group-add ? root.selected-count > 0 : Theme.has-content(root.new-group-name));
                             clicked => { dialog.create(); }
+                        }
+                        if dialog.whats-new: Button {
+                            primary: true;
+                            label: "Got it";
+                            clicked => { root.dismiss(); }
                         }
                         if dialog.settings: Button {
                             primary: true;
