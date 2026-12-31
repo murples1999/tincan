@@ -701,6 +701,7 @@ fn main() -> anyhow::Result<()> {
 
             // Wait briefly after launch, then poll GitHub Releases every 30 minutes
             tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            let mut failure_shown = false;
             loop {
                 if let Ok(updater::UpdateCheck::Available(info)) = updater::check_for_update().await {
                     let was_hidden = !bg_state.window_visible.load(Ordering::Relaxed);
@@ -718,6 +719,18 @@ fn main() -> anyhow::Result<()> {
                     }
                     if let Err(err) = updater::download_and_install(&info, was_hidden).await {
                         tracing::warn!("Auto-update to {} failed: {}", info.version, err);
+                        let msg = format!("Couldn't update to {}: {}", info.version, err);
+                        let weak_e = weak.clone();
+                        let status = msg.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak_e.upgrade() {
+                                ui.set_update_status(status.into());
+                            }
+                        });
+                        // Retries repeat every 30 minutes; only interrupt the user once.
+                        if !was_hidden && !std::mem::replace(&mut failure_shown, true) {
+                            show_toast(&weak, &rt_bg, msg);
+                        }
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
@@ -1032,9 +1045,27 @@ fn main() -> anyhow::Result<()> {
 
     // Run Slint event loop (stays alive when hidden to tray until explicitly quit!)
     let start_hidden = std::env::args().any(|a| a == "--start-hidden");
+    // On macOS the icon is only created once the event loop runs, so check it from there.
+    #[cfg(target_os = "macos")]
+    let has_tray = tray.is_some();
+    #[cfg(not(target_os = "macos"))]
     let has_tray = tray.as_ref().as_ref().is_some_and(TrayHandle::is_available);
     if start_hidden && has_tray {
         app_state.window_visible.store(false, Ordering::Relaxed);
+        // Runs after the icon's own creation, which was queued first.
+        #[cfg(target_os = "macos")]
+        {
+            let weak = ui_weak.clone();
+            let state = app_state.clone();
+            let tray = tray.clone();
+            slint::invoke_from_event_loop(move || {
+                let has_icon = tray.as_ref().as_ref().is_some_and(TrayHandle::is_available);
+                if !has_icon && let Some(ui) = weak.upgrade() {
+                    state.window_visible.store(true, Ordering::Relaxed);
+                    let _ = ui.show();
+                }
+            })?;
+        }
     } else {
         // Show "What's New" once per version when launching visibly (skip if first-time welcome modal is active).
         let unseen = initial_settings.last_seen_version != updater::CURRENT_VERSION;

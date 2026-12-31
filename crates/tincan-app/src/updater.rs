@@ -1,5 +1,10 @@
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
+#[cfg(target_os = "macos")]
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 pub const REPO_OWNER: &str = "murples1999";
 pub const REPO_NAME: &str = "tincan";
@@ -163,6 +168,11 @@ pub async fn check_for_update() -> Result<UpdateCheck> {
 }
 
 pub async fn download_and_install(update: &AvailableUpdate, start_hidden: bool) -> Result<()> {
+    // Check before downloading, so a copy that can't be replaced keeps running.
+    #[cfg(target_os = "macos")]
+    let target_app =
+        updatable_app(&std::env::current_exe().context("Locate current executable")?)?;
+
     let client = http_client()?;
     let resp = client
         .get(&update.download_url)
@@ -189,7 +199,9 @@ pub async fn download_and_install(update: &AvailableUpdate, start_hidden: bool) 
 
     #[cfg(target_os = "macos")]
     {
-        install_macos(&bytes, &tmp_dir, start_hidden)?;
+        let installed = install_macos(&bytes, &tmp_dir, &target_app, start_hidden);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        installed?;
     }
 
     Ok(())
@@ -259,60 +271,120 @@ fn install_windows(exe_bytes: &[u8], tmp_dir: &std::path::Path, start_hidden: bo
 }
 
 #[cfg(target_os = "macos")]
-fn install_macos(dmg_bytes: &[u8], tmp_dir: &std::path::Path, start_hidden: bool) -> Result<()> {
+fn install_macos(
+    dmg_bytes: &[u8],
+    tmp_dir: &Path,
+    target_app: &Path,
+    start_hidden: bool,
+) -> Result<()> {
     let dmg_path = tmp_dir.join("TinCan.dmg");
     let mount_dir = tmp_dir.join("mnt");
     std::fs::write(&dmg_path, dmg_bytes).context("Write macOS DMG")?;
     std::fs::create_dir_all(&mount_dir)?;
 
-    let status = std::process::Command::new("hdiutil")
-        .args([
-            "attach",
-            dmg_path.to_str().unwrap_or(""),
-            "-nobrowse",
-            "-quiet",
-            "-mountpoint",
-            mount_dir.to_str().unwrap_or(""),
-        ])
+    let status = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-quiet", "-mountpoint"])
+        .arg(&mount_dir)
+        .arg(&dmg_path)
         .status()
         .context("Mount update DMG")?;
     if !status.success() {
         return Err(anyhow!("Failed to mount update DMG"));
     }
+    let replaced = replace_app(&mount_dir.join("TinCan.app"), target_app);
+    let _ = Command::new("hdiutil")
+        .args(["detach", "-force", "-quiet"])
+        .arg(&mount_dir)
+        .status();
+    replaced?;
+    let _ = std::fs::remove_dir_all(tmp_dir);
 
-    let current_exe = std::env::current_exe().context("Locate current executable")?;
-    let target_app = current_exe
-        .ancestors()
-        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("/Applications/TinCan.app"));
-
-    let src_app = mount_dir.join("TinCan.app");
-    if !src_app.exists() {
-        let _ = std::process::Command::new("hdiutil")
-            .args(["detach", mount_dir.to_str().unwrap_or(""), "-quiet"])
-            .status();
-        return Err(anyhow!("TinCan.app not found inside update DMG"));
+    // Relaunch once this process has exited.
+    let mut relaunch = Command::new("/bin/sh");
+    relaunch
+        .args(["-c", "sleep 1; exec open -n \"$@\"", "sh"])
+        .arg(target_app);
+    if start_hidden {
+        relaunch.args(["--args", "--start-hidden"]);
     }
-
-    let extra_args = if start_hidden {
-        " --args --start-hidden"
-    } else {
-        ""
-    };
-    let script = format!(
-        "sleep 1; rm -rf \"{dst}\" && cp -R \"{src}\" \"{dst}\" && hdiutil detach \"{mnt}\" -quiet; rm -rf \"{tmp}\"; open -n \"{dst}\"{extra}",
-        dst = target_app.display(),
-        src = src_app.display(),
-        mnt = mount_dir.display(),
-        tmp = tmp_dir.display(),
-        extra = extra_args,
-    );
-    std::process::Command::new("/bin/sh")
-        .args(["-c", &script])
+    relaunch
         .spawn()
-        .context("Launch macOS update helper")?;
+        .context("Update installed. Quit and reopen TinCan to finish")?;
     std::process::exit(0);
+}
+
+/// Finds the app bundle containing `exe`, or explains why it can't be updated in place.
+/// Apps opened from the DMG, or relocated by Gatekeeper, run from a read-only volume.
+#[cfg(target_os = "macos")]
+fn updatable_app(exe: &Path) -> Result<PathBuf> {
+    let app = exe
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+        .ok_or_else(|| anyhow!("TinCan isn't running from TinCan.app"))?;
+    let staging = staging_dir(app)?;
+    match std::fs::create_dir(&staging) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir(&staging);
+            Ok(app.to_path_buf())
+        }
+        Err(err) if app.starts_with("/Applications") => Err(anyhow!(
+            "TinCan can't write to Applications ({err}). Install the new version from the DMG instead"
+        )),
+        Err(_) => Err(anyhow!(
+            "Move TinCan to Applications and open it from there to get updates"
+        )),
+    }
+}
+
+/// A new directory next to `app`, so that moving bundles in and out of it is a plain rename.
+#[cfg(target_os = "macos")]
+fn staging_dir(app: &Path) -> Result<PathBuf> {
+    let parent = app.parent().context("Invalid app path")?;
+    Ok(parent.join(format!(".tincan-update-{}", uuid::Uuid::new_v4())))
+}
+
+/// Replaces `target` with a verified copy of `src`. On failure `target` is left as it was.
+#[cfg(target_os = "macos")]
+fn replace_app(src: &Path, target: &Path) -> Result<()> {
+    let staging = staging_dir(target)?;
+    std::fs::create_dir(&staging).context("Create update folder")?;
+    let staged = staging.join("new.app");
+    let previous = staging.join("previous.app");
+
+    let result = (|| {
+        let copied = Command::new("cp")
+            .arg("-R")
+            .arg(src)
+            .arg(&staged)
+            .status()
+            .context("Copy new version")?;
+        if !copied.success() {
+            return Err(anyhow!("Could not copy the new version"));
+        }
+        let verified = Command::new("codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&staged)
+            .status()
+            .context("Verify new version")?;
+        if !verified.success() {
+            return Err(anyhow!("The new version is damaged"));
+        }
+
+        std::fs::rename(target, &previous).context("Move the old version aside")?;
+        if let Err(err) = std::fs::rename(&staged, target) {
+            std::fs::rename(&previous, target).with_context(|| {
+                format!("Restore the old version from {}", previous.display())
+            })?;
+            return Err(err).context("Move the new version into place");
+        }
+        Ok(())
+    })();
+
+    // Never delete the only remaining copy of the app.
+    if target.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -324,5 +396,99 @@ mod tests {
         assert!(parse_semver("v0.2.0") > parse_semver("0.1.0"));
         assert!(parse_semver("v1.0.0") > parse_semver("v0.9.9"));
         assert_eq!(parse_semver("v0.2.0"), parse_semver("0.2.0"));
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new() -> Self {
+                let dir = std::env::temp_dir().join(format!("tincan-test-{}", uuid::Uuid::new_v4()));
+                fs::create_dir_all(dir.join("installed")).unwrap();
+                Self(dir)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn bundle(app: &Path, version: &str) {
+            let macos = app.join("Contents/MacOS");
+            fs::create_dir_all(&macos).unwrap();
+            fs::write(
+                app.join("Contents/Info.plist"),
+                format!(
+                    "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>tincan</string>\
+                     <key>CFBundleIdentifier</key><string>dev.tincan.test</string>\
+                     <key>CFBundleVersion</key><string>{version}</string></dict></plist>"
+                ),
+            )
+            .unwrap();
+            fs::copy("/usr/bin/true", macos.join("tincan")).unwrap();
+            let signed = Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(app)
+                .output()
+                .unwrap();
+            assert!(signed.status.success(), "{signed:?}");
+        }
+
+        fn is_version(app: &Path, version: &str) -> bool {
+            fs::read_to_string(app.join("Contents/Info.plist"))
+                .is_ok_and(|p| p.contains(&format!("<string>{version}</string>")))
+        }
+
+        fn entries(dir: &Path) -> usize {
+            fs::read_dir(dir).unwrap().count()
+        }
+
+        #[test]
+        fn replaces_app_and_cleans_up() {
+            let tmp = TempDir::new();
+            let (src, app) = (tmp.0.join("TinCan.app"), tmp.0.join("installed/TinCan.app"));
+            bundle(&src, "2");
+            bundle(&app, "1");
+            replace_app(&src, &app).unwrap();
+            assert!(is_version(&app, "2"));
+            assert_eq!(entries(app.parent().unwrap()), 1);
+        }
+
+        #[test]
+        fn failed_update_keeps_old_app() {
+            let tmp = TempDir::new();
+            let (src, app) = (tmp.0.join("TinCan.app"), tmp.0.join("installed/TinCan.app"));
+            bundle(&app, "1");
+
+            assert!(replace_app(&src, &app).is_err(), "missing source");
+            assert!(is_version(&app, "1"));
+
+            bundle(&src, "2");
+            fs::write(src.join("Contents/Info.plist"), "truncated").unwrap();
+            assert!(replace_app(&src, &app).is_err(), "damaged source");
+            assert!(is_version(&app, "1"));
+            assert_eq!(entries(app.parent().unwrap()), 1);
+        }
+
+        #[test]
+        fn read_only_location_is_not_updatable() {
+            let tmp = TempDir::new();
+            let dir = tmp.0.join("installed");
+            let exe = dir.join("TinCan.app/Contents/MacOS/tincan");
+            assert_eq!(updatable_app(&exe).unwrap(), dir.join("TinCan.app"));
+            assert_eq!(entries(&dir), 0);
+
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let err = updatable_app(&exe).unwrap_err().to_string();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(err.contains("Move TinCan to Applications"), "{err}");
+        }
     }
 }
