@@ -806,10 +806,11 @@ impl TinCanEngine {
     }
 
     pub async fn send_text(&self, conversation_id: &str, body: &str) -> Result<ChatMessage> {
-        let trimmed = body.trim();
-        if trimmed.is_empty() {
+        if body.trim().is_empty() {
             return Err(anyhow!("Message cannot be empty"));
         }
+        // Trim only leading/trailing blank newlines so leading spaces on line 1 (e.g. ASCII art/code) are preserved.
+        let cleaned = body.trim_matches(|c| c == '\r' || c == '\n');
         let conv = self
             .ctx
             .storage
@@ -824,7 +825,7 @@ impl TinCanEngine {
             conversation_id: conv.id.clone(),
             sender_peer_id: profile.peer_id.clone(),
             sender_name: profile.display_name.clone(),
-            body: trimmed.to_string(),
+            body: cleaned.to_string(),
             file_offer: None,
             timestamp: now,
             delivery: DeliveryStatus::Queued,
@@ -833,7 +834,7 @@ impl TinCanEngine {
         self.ctx.storage.insert_message(&chat_msg)?;
         self.ctx
             .storage
-            .update_conversation_preview(&conv.id, trimmed, now)?;
+            .update_conversation_preview(&conv.id, cleaned.trim(), now)?;
 
         let _ = self.ctx.event_tx.send(EngineEvent::MessageReceived {
             conversation_id: conv.id.clone(),
@@ -850,14 +851,14 @@ impl TinCanEngine {
             let wire = match conv.kind {
                 ConversationKind::Direct => ControlMessage::DirectMessage {
                     message_id: message_id.clone(),
-                    body: trimmed.to_string(),
+                    body: cleaned.to_string(),
                     timestamp: now,
                 },
                 ConversationKind::Group => ControlMessage::GroupMessage {
                     message_id: message_id.clone(),
                     group_id: conv.id.clone(),
                     group_name: conv.title.clone(),
-                    body: trimmed.to_string(),
+                    body: cleaned.to_string(),
                     timestamp: now,
                 },
             };

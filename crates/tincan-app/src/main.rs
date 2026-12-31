@@ -1014,6 +1014,37 @@ fn apply_settings_to_ui(ui: &MainWindow, s: &AppSettings) {
     ui.set_setting_zoom_percent(s.zoom_percent as i32);
     ui.global::<Theme>().set_dark(s.dark_mode);
     ui.global::<Theme>().set_zoom(s.zoom_percent as f32 / 100.0);
+    ui.global::<Theme>()
+        .set_mono_font(detect_system_mono_font().into());
+}
+
+fn detect_system_mono_font() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo".to_string()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Consolas".to_string()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(out) = std::process::Command::new("fc-match")
+            .args(["-f", "%{family}", "monospace"])
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                if let Some(first) = raw.split(',').next() {
+                    let trimmed = first.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+        "DejaVu Sans Mono".to_string()
+    }
 }
 
 fn update_tray_unread(tray: &Option<TrayHandle>, engine: &TinCanEngine, state: &AppState) {

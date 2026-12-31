@@ -897,7 +897,7 @@ export component MainWindow inherits Window {
                                 Label { text: "Manual installation"; }
                                 Note {
                                     text: root.tailscale-install-cmd;
-                                    font-family: "monospace";
+                                    font-family: Theme.mono-font;
                                     font-size: Theme.small;
                                 }
                                 HorizontalLayout {
@@ -1214,7 +1214,7 @@ export component MainWindow inherits Window {
                             Rule {}
                             Label { text: "Listening port   " + root.listen-port; }
                             Label { text: "Peer ID"; }
-                            Note { text: root.peer-id; font-family: "monospace"; font-size: Theme.small; }
+                            Note { text: root.peer-id; font-family: Theme.mono-font; font-size: Theme.small; }
                             HorizontalLayout {
                                 alignment: start;
                                 Button {

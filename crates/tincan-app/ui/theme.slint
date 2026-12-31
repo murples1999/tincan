@@ -1,6 +1,7 @@
 export global Theme {
     in-out property <bool> dark: true;
     in-out property <float> zoom: 1.0;
+    in-out property <string> mono-font: "monospace";
 
     // Let text scale fully. Bound control padding so the editor retains space at 160%.
     out property <float> scale: clamp(zoom, 0.9, 1.23);
@@ -38,5 +39,15 @@ export global Theme {
 
     public pure function has-content(value: string) -> bool {
         return value.replace-all(" ", "").replace-all("\n", "").replace-all("\u{9}", "") != "";
+    }
+
+    public pure function is-monospace(value: string) -> bool {
+        return value.replace-all("```", "") != value
+            || value.replace-all("─", "") != value
+            || value.replace-all("│", "") != value
+            || value.replace-all("╭", "") != value
+            || value.replace-all("┌", "") != value
+            || value.replace-all("═", "") != value
+            || (value.replace-all("\n", "") != value && value.replace-all("   ", "") != value);
     }
 }
