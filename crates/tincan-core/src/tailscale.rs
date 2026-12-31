@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow};
@@ -59,7 +59,7 @@ impl TailscaleState {
     pub fn summary(&self) -> String {
         match self {
             Self::NotInstalled => "Tailscale not installed".into(),
-            Self::DaemonStopped { .. } => "Tailscale service stopped".into(),
+            Self::DaemonStopped { .. } => "Tailscale not responding".into(),
             Self::NeedsLogin { .. } => "Tailscale sign-in required".into(),
             Self::Connected {
                 self_ip,
@@ -159,16 +159,31 @@ struct RawNode {
     os: Option<String>,
 }
 
+/// Build a command that runs the Tailscale CLI.
+fn tailscale_command(bin: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(bin);
+    // The macOS app and its CLI are the same executable. Without this, it can try to start the app
+    // instead of the CLI when it is not run from a terminal.
+    #[cfg(target_os = "macos")]
+    command.env("TAILSCALE_BE_CLI", "1");
+    command
+}
+
 /// Inspect existing Tailscale installation and live connection state without modifying it.
 pub async fn detect_tailscale() -> TailscaleState {
     let Some(bin) = find_tailscale_binary() else {
         return TailscaleState::NotInstalled;
     };
+    query_tailscale(&bin).await
+}
+
+async fn query_tailscale(bin: &Path) -> TailscaleState {
     let bin_str = bin.to_string_lossy().to_string();
 
     let output = match timeout(
         Duration::from_secs(4),
-        Command::new(&bin)
+        tailscale_command(bin)
             .args(["status", "--json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -304,7 +319,7 @@ pub async fn start_tailscale_login() -> Result<String> {
     let bin = find_tailscale_binary()
         .ok_or_else(|| anyhow!("Tailscale is not installed on this machine yet"))?;
 
-    let child = Command::new(&bin)
+    let child = tailscale_command(&bin)
         .args(["up"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -422,4 +437,29 @@ fn extract_https_url(text: &str) -> Option<String> {
     text.split_whitespace()
         .find(|w| w.starts_with("https://"))
         .map(|w| w.trim_matches(|c: char| c == '"' || c == '\'' || c == ')' || c == '.').to_string())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn runs_macos_app_binary_as_cli() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("Tailscale");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+if [ "$TAILSCALE_BE_CLI" != 1 ]; then echo "The Tailscale GUI failed to start"; exit 1; fi
+echo '{"BackendState":"Running","Self":{"HostName":"mac","TailscaleIPs":["100.64.0.1"]}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = query_tailscale(&bin).await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(state.self_ip(), Some("100.64.0.1"), "{state:?}");
+    }
 }

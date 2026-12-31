@@ -884,7 +884,7 @@ fn apply_tailscale_to_ui(ui: &MainWindow, ts: &TailscaleState, engine: &TinCanEn
             ui.set_tailscale_ip("".into());
             ui.set_tailscale_details(
                 format!(
-                    "Tailscale is installed, but its background service isn't running ({}).",
+                    "Tailscale is installed, but TinCan couldn't read its status ({}).",
                     details
                 )
                 .into(),
