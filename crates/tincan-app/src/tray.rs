@@ -9,11 +9,41 @@ pub fn send_desktop_notification(title: &str, body: &str) {
     let title = title.to_string();
     let body = body.to_string();
     std::thread::spawn(move || {
-        let _ = notify_rust::Notification::new()
-            .appname("TinCan")
-            .summary(&title)
-            .body(&body)
-            .show();
+        #[cfg(target_os = "windows")]
+        ensure_windows_toast_app_id();
+
+        let mut n = notify_rust::Notification::new();
+        n.appname("TinCan").summary(&title).body(&body);
+        #[cfg(target_os = "windows")]
+        n.app_id("dev.tincan.TinCan");
+        let _ = n.show();
+    });
+}
+
+/// Registers TinCan's AppUserModelID in HKCU (no admin required) so Windows Toast notifications
+/// display "TinCan" instead of "Windows PowerShell".
+#[cfg(target_os = "windows")]
+fn ensure_windows_toast_app_id() {
+    use std::os::windows::process::CommandExt;
+    use std::sync::Once;
+
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Classes\AppUserModelId\dev.tincan.TinCan",
+                "/v",
+                "DisplayName",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "TinCan",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
     });
 }
 
