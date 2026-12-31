@@ -8,6 +8,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone)]
 pub struct AvailableUpdate {
     pub version: String,
+    #[allow(dead_code)]
     pub asset_name: String,
     pub download_url: String,
 }

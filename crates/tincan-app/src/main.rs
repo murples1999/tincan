@@ -449,6 +449,7 @@ fn main() -> anyhow::Result<()> {
         let rt = rt.clone();
         ui.on_copy_text(move |text| {
             let value = text.to_string();
+            #[allow(unused_mut)]
             let mut copied = false;
 
             #[cfg(target_os = "linux")]

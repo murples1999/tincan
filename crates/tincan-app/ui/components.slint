@@ -532,7 +532,7 @@ component MarkdownBlock inherits Rectangle {
             text: root.block.text;
             horizontal-stretch: 1;
             color: root.quote ? Theme.secondary : Theme.ink;
-            font-family: root.code ? "DejaVu Sans Mono" : "";
+            font-family: root.code ? "monospace" : "";
             font-size: root.heading ? Theme.title : root.code ? Theme.small : Theme.body;
             font-weight: root.heading ? 700 : root.block.bold ? 600 : 400;
             font-italic: root.quote || root.block.italic;
