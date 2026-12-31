@@ -1,0 +1,1268 @@
+import { ScrollView, Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { TinCanLogo, Icons, Glyph } from "icons.slint";
+import {
+    ConversationItem, MdBlockItem, MessageItem, PeerItem, TailnetDeviceItem,
+    Action, Button, Tool, Label, Section, Note, Rule, Field, SwitchRow,
+    Avatar, ConversationRow, Composer, MessageBubble, PeerRow
+} from "components.slint";
+
+export { Theme, ConversationItem, MdBlockItem, MessageItem, PeerItem, TailnetDeviceItem }
+
+export component MainWindow inherits Window {
+    title: "TinCan — Private Tailscale Chat";
+    default-font-family: "Adwaita Sans";
+    preferred-width: 1160px;
+    preferred-height: 804px;
+    min-width: 840px;
+    min-height: 580px;
+    background: Theme.canvas;
+
+    // Match Slint's scrollbars, tooltips and native editing menus to the app.
+    private property <ColorScheme> scheme: Theme.dark ? ColorScheme.dark : ColorScheme.light;
+    init => { Palette.color-scheme = scheme; }
+    changed scheme => { Palette.color-scheme = scheme; }
+
+    // Profile & Tailscale state
+    in-out property <string> username: "TinCan User";
+    in-out property <string> peer-id: "";
+    in-out property <int> listen-port: 48721;
+    in-out property <string> download-dir: "";
+    in-out property <bool> setting-close-to-tray: true;
+    in-out property <bool> setting-tray-unread-badge: true;
+    in-out property <bool> setting-desktop-notifications: true;
+    in-out property <bool> setting-notification-previews: true;
+    in-out property <int> setting-zoom-percent: 100;
+    in-out property <string> tailscale-status-kind: "checking";
+    in-out property <string> tailscale-summary: "Checking Tailscale…";
+    in-out property <string> tailscale-ip: "";
+    in-out property <string> tailscale-install-cmd: "";
+    in-out property <string> tailscale-details: "";
+
+    // Conversations & Active chat
+    in-out property <[ConversationItem]> conversations: [];
+    in-out property <string> active-conversation-id: "";
+    in-out property <string> active-conversation-title: "";
+    in-out property <string> active-conversation-subtitle: "";
+    in-out property <string> active-conversation-initials: "TC";
+    in-out property <bool> active-conversation-is-group: false;
+    in-out property <bool> active-conversation-online: false;
+    in-out property <int> active-conversation-member-count: 0;
+    in-out property <bool> show-members-panel: false;
+    in-out property <[PeerItem]> active-group-members: [];
+    in-out property <[MessageItem]> messages: [];
+    in-out property <[PeerItem]> peers: [];
+
+    // Composer & Search
+    in-out property <string> search-query: "";
+    in-out property <string> draft-text: "";
+
+    // Setup, invitations and group membership
+    in-out property <bool> local-preview;
+    in-out property <string> setup-name;
+    in-out property <string> flow-error;
+    in-out property <bool> flow-busy;
+    in-out property <string> network-link;
+    in-out property <string> join-description;
+    in-out property <bool> join-has-link;
+    in-out property <bool> link-opened;
+    in-out property <bool> group-add;
+    in-out property <int> selected-count;
+    private property <bool> include-network: true;
+    changed include-network => {
+        network-link = "";
+        flow-error = "";
+        if (active-modal == "invite" && invite-tab == 1) { keys.focus(); }
+    }
+    changed network-link => { flow-error = ""; }
+    changed setup-name => { flow-error = ""; }
+    Timer {
+        interval: 4s;
+        running: root.active-modal == "waiting" && !root.flow-busy;
+        triggered => { root.refresh-tailscale(); }
+    }
+    callback confirm-name();
+    callback check-join();
+    callback open-network-invite();
+    callback begin-group();
+    in-out property <string> active-modal: "";
+    in-out property <int> invite-tab: 0; // 0 = On Tailnet, 1 = Invite New, 2 = Join with Code
+    in-out property <[TailnetDeviceItem]> tailnet-devices: [];
+    in-out property <string> my-invite-code: "";
+    in-out property <string> join-invite-input: "";
+    in-out property <string> new-group-name: "";
+    in-out property <string> settings-username-input: "";
+    in-out property <string> toast-message: "";
+
+    // Callbacks to Rust backend
+    callback select-conversation(string);
+    callback send-message(string);
+    callback pick-and-send-file();
+    callback download-file(string);
+    callback decline-file(string);
+    callback cancel-download(string);
+    callback open-file-folder(string);
+    callback copy-text(string);
+    callback copy-invite-message();
+    callback open-tailscale-admin();
+    callback connect-tailnet-device(string);
+    callback request-direct-invite();
+    callback request-group-invite();
+    callback accept-invite(string);
+    callback create-group(string);
+    callback toggle-peer-selected(int);
+    callback save-username(string);
+    callback save-settings(bool, bool, bool, bool, bool);
+    callback adjust-zoom(int); // +10, -10, or 0 to reset to 100%
+    callback choose-download-dir();
+    callback refresh-tailscale();
+    callback start-tailscale-login();
+    callback install-tailscale();
+    callback search-changed(string);
+
+    // Stage editable preferences until Save. Folder and zoom have immediate backend callbacks.
+    private property <bool> close-in-tray;
+    private property <bool> badge;
+    private property <bool> notify;
+    private property <bool> previews;
+    private property <bool> dark;
+    private property <int> settings-tab;
+    private property <bool> connected: tailscale-status-kind == "connected";
+    private property <bool> in-chat: active-conversation-id != "";
+    in-out property <bool> group-code: false;
+    private property <bool> drawer: active-conversation-is-group && show-members-panel;
+    private property <length> drawer-width: 254px * Theme.scale;
+    private property <bool> overlay: chat.width - drawer-width < 500px * Theme.scale;
+    private property <bool> compact: chat.width < 660px * Theme.zoom;
+
+    function new-chat(tab: int) {
+        flow-error = "";
+        group-add = false;
+        include-network = true;
+        network-link = "";
+        group-code = false;
+        invite-tab = tab;
+        my-invite-code = "";
+        active-modal = "invite";
+        refresh-tailscale();
+        if (tab == 1 && connected) { request-direct-invite(); }
+    }
+    function invite-group() {
+        group-add = true;
+        flow-error = "";
+        active-modal = "group";
+        begin-group();
+    }
+    function share-group() {
+        group-code = true;
+        include-network = true;
+        flow-error = "";
+        network-link = "";
+        invite-tab = 1;
+        my-invite-code = "";
+        active-modal = "invite";
+        if (connected) { request-group-invite(); }
+    }
+    function setup() {
+        refresh-tailscale();
+        active-modal = "tailscale";
+    }
+    function group() {
+        group-add = false;
+        flow-error = "";
+        begin-group();
+        new-group-name = "";
+        active-modal = "group";
+    }
+    function settings() {
+        close-in-tray = setting-close-to-tray;
+        badge = setting-tray-unread-badge;
+        notify = setting-desktop-notifications;
+        previews = setting-notification-previews;
+        dark = Theme.dark;
+        settings-tab = 0;
+        settings-username-input = username;
+        active-modal = "settings";
+    }
+    function persist() {
+        save-settings(setting-close-to-tray, setting-tray-unread-badge,
+            setting-desktop-notifications, setting-notification-previews, Theme.dark);
+    }
+    function clear-search() {
+        if (search-query != "") {
+            search-query = "";
+            search-changed("");
+        }
+    }
+    function open-chat(id: string) {
+        clear-search();
+        select-conversation(id);
+        composer.focus();
+    }
+    function dismiss() {
+        if (flow-busy) { return; }
+        group-add = false;
+        group-code = false;
+        setup-name = "";
+        flow-error = "";
+        network-link = "";
+        join-invite-input = "";
+        active-modal = "";
+    }
+
+    // Successful joins and group changes can also close the dialog from Rust.
+    changed active-modal => {
+        if (active-modal == "waiting" || active-modal == "tailscale") { keys.focus(); }
+        if (active-modal == "") {
+            if (in-chat) { composer.focus(); } else { keys.focus(); }
+        }
+    }
+
+    // Hold only unsent drafts, and only for this window's lifetime.
+    private property <string> draft-owner;
+    private property <[{ id: string, body: string }]> drafts: [];
+    for draft[index] in root.drafts: Rectangle {
+        visible: false;
+        private property <bool> current: root.draft-owner == draft.id;
+        changed current => {
+            if (self.current) {
+                composer.restore(draft.body);
+                root.drafts.remove(index);
+            }
+        }
+    }
+    changed active-conversation-id => {
+        if (active-modal == "" && in-chat) { composer.focus(); }
+        if (draft-owner != "" && draft-text != "") {
+            drafts.push({ id: draft-owner, body: draft-text });
+        }
+        draft-owner = active-conversation-id;
+        draft-text = "";
+        show-members-panel = false;
+        timeline.latest();
+    }
+
+    forward-focus: keys;
+    keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        capture-key-pressed(e) => {
+            if (e.modifiers.control) {
+                if (e.text == "=" || e.text == "+") { root.adjust-zoom(10); return accept; }
+                if (e.text == "-" || e.text == "_") { root.adjust-zoom(-10); return accept; }
+                if (e.text == "0") { root.adjust-zoom(0); return accept; }
+                if (root.active-modal == "") {
+                    if (e.text == "k" || e.text == "f") { search.highlight(); return accept; }
+                    if (e.text == "n") { root.new-chat(0); return accept; }
+                    if (e.text == ",") { root.settings(); return accept; }
+                }
+            }
+            if (e.text == Key.Escape) {
+                if (root.active-modal != "") { root.dismiss(); }
+                else if (root.drawer) { root.show-members-panel = false; }
+                else { root.clear-search(); if (root.in-chat) { composer.focus(); } }
+                return accept;
+            }
+            return reject;
+        }
+
+        workspace := FocusScope {
+            focus-on-tab-navigation: false;
+            capture-key-pressed(e) => {
+                if (root.active-modal != "" && e.text != Key.Tab) { return accept; }
+                return reject;
+            }
+            width: 100%;
+            height: 100%;
+            sidebar := Rectangle {
+                x: 0px;
+                width: min(root.width * 0.38, clamp(root.width * 0.275, 286px, 350px) * Theme.scale);
+                height: 100%;
+                background: Theme.rail;
+                VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    HorizontalLayout {
+                        height: Theme.header;
+                        spacing: 10px;
+                        VerticalLayout { alignment: center; TinCanLogo { size: 34px * Theme.scale; } }
+                        Label {
+                            text: "TinCan";
+                            font-size: Theme.heading;
+                            letter-spacing: -0.6px;
+                            font-weight: 750;
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Tool {
+                                icon: Theme.dark ? Icons.sun : Icons.moon;
+                                hint: Theme.dark ? "Switch to light mode" : "Switch to dark mode";
+                                icon-size: 21px * Theme.scale;
+                                clicked => { Theme.dark = !Theme.dark; root.persist(); }
+                            }
+                        }
+                    }
+                    search := Field {
+                        search: true;
+                        placeholder: "Search chats";
+                        value <=> root.search-query;
+                        edited(q) => { root.search-changed(q); chats.content-y = 0px; }
+                        submitted => {
+                            if (root.conversations.length > 0) { root.open-chat(root.conversations[0].id); }
+                        }
+                    }
+                    Rectangle { height: 12px; }
+                    HorizontalLayout {
+                        spacing: 9px;
+                        Button {
+                            horizontal-stretch: 1;
+                            primary: true;
+                            icon: Icons.plus;
+                            label: "New chat";
+                            Tooltip { text: @markdown("New chat  ·  Ctrl + N"); }
+                            clicked => { root.new-chat(0); }
+                        }
+                        if sidebar.width > 273px * Theme.zoom: Button {
+                            horizontal-stretch: 1;
+                            icon: Icons.users;
+                            label: "New group";
+                            clicked => { root.group(); }
+                        }
+                        if sidebar.width <= 273px * Theme.zoom: Tool {
+                            icon: Icons.users;
+                            quiet: false;
+                            hint: "New group";
+                            clicked => { root.group(); }
+                        }
+                    }
+                    Section {
+                        text: root.search-query == "" ? "CONVERSATIONS" : "SEARCH RESULTS";
+                        height: 48px * Theme.scale;
+                    }
+                    chats := ScrollView {
+                        vertical-stretch: 1;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            width: chats.visible-width;
+                            spacing: 4px;
+                            alignment: start;
+                            if root.conversations.length == 0: VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                Label {
+                                    text: root.search-query == "" ? "No chats yet" : "No matches";
+                                    horizontal-alignment: center;
+                                }
+                                Note {
+                                    text: root.search-query == "" ? "Start a chat with someone on your tailnet." : "Try a different name.";
+                                    font-size: Theme.small;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                            for conv in root.conversations: ConversationRow {
+                                item: conv;
+                                current: root.active-conversation-id == conv.id;
+                                clicked => { root.open-chat(conv.id); }
+                            }
+                        }
+                    }
+                    Action {
+                        height: 46px * Theme.scale;
+                        description: root.tailscale-summary;
+                        clicked => { root.setup(); }
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 6px;
+                            spacing: 9px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 20px;
+                                    height: 20px;
+                                    for i in 9: Rectangle {
+                                        x: mod(i, 3) * 7px;
+                                        y: floor(i / 3) * 7px;
+                                        height: 5px;
+                                        width: 5px;
+                                        border-radius: 3px;
+                                        background: Theme.secondary;
+                                        opacity: (i >= 3 && i <= 5) || i == 7 ? 1 : 0.35;
+                                    }
+                                }
+                            }
+                            Label {
+                                text: "Tailscale";
+                                horizontal-stretch: 1;
+                                font-size: min(Theme.label, sidebar.width / 17);
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: 7px;
+                                    width: 7px;
+                                    border-radius: 4px;
+                                    background: root.connected ? Theme.success : Theme.warning;
+                                }
+                            }
+                            Label {
+                                text: root.connected ? "Connected" : root.tailscale-status-kind == "checking" ? "Checking" :
+                                    root.tailscale-status-kind == "needs_login" ? "Sign in" : "Set up";
+                                font-size: min(Theme.small, sidebar.width / 18);
+                                color: root.connected ? Theme.success : Theme.warning;
+                                font-weight: 500;
+                            }
+                            VerticalLayout { alignment: center; Glyph { icon: Icons.right; size: 15px; ink: Theme.muted; } }
+                        }
+                    }
+                    Rectangle { height: 6px; }
+                    Rule {}
+                    Rectangle { height: 8px; }
+                    Action {
+                        height: 58px * Theme.scale;
+                        description: "Settings for " + root.username;
+                        clicked => { root.settings(); }
+                        HorizontalLayout {
+                            spacing: 11px;
+                            padding-left: 6px;
+                            padding-right: 9px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 36px * Theme.scale;
+                                    height: self.width;
+                                    border-radius: self.width / 2;
+                                    background: Theme.field;
+                                    Glyph { icon: Icons.device; }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 3px;
+                                Label { text: root.username; }
+                                Label {
+                                    text: root.connected ? root.tailscale-ip : "Local profile";
+                                    font-size: Theme.small;
+                                    color: Theme.muted;
+                                    font-weight: 400;
+                                }
+                            }
+                            VerticalLayout { alignment: center; Glyph { icon: Icons.gear; size: 21px * Theme.scale; } }
+                        }
+                        Tooltip { text: @markdown("Settings  ·  Ctrl + ,"); }
+                    }
+                    Rectangle { height: 10px; }
+                }
+            }
+            Rectangle { x: sidebar.width; width: 1px; height: 100%; background: Theme.line; }
+
+            chat := Rectangle {
+                x: sidebar.width + 1px;
+                width: parent.width - self.x;
+                height: 100%;
+                if !root.in-chat: VerticalLayout {
+                    width: min(460px * Theme.scale, chat.width - 48px);
+                    alignment: center;
+                    spacing: 15px;
+                    HorizontalLayout { alignment: center; TinCanLogo { size: 64px * Theme.scale; } }
+                    Label {
+                        text: "Welcome to TinCan";
+                        font-size: Theme.heading;
+                        horizontal-alignment: center;
+                    }
+                    Note {
+                        text: root.connected ? "Choose a chat or start a private conversation with someone on your Tailscale network." :
+                            "Connect Tailscale to send private messages and share files directly between your devices.";
+                        horizontal-alignment: center;
+                    }
+                    Rectangle { height: 5px; }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        Button {
+                            primary: true;
+                            label: root.connected ? "New chat" : "Set up Tailscale";
+                            icon: Icons.plus;
+                            clicked => { if (root.connected) { root.new-chat(0); } else { root.setup(); } }
+                        }
+                        Button {
+                            label: "Join with link or code";
+                            clicked => { root.new-chat(2); }
+                        }
+                    }
+                }
+
+                header := Rectangle {
+                    visible: root.in-chat;
+                    y: 0px;
+                    width: 100%;
+                    height: Theme.header;
+                    HorizontalLayout {
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            Avatar {
+                                initials: root.active-conversation-initials;
+                                group: root.active-conversation-is-group;
+                                online: root.active-conversation-online;
+                                presence: true;
+                                ring: Theme.canvas;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 3px;
+                            alignment: center;
+                            Label { text: root.active-conversation-title; font-size: Theme.title; }
+                            Label {
+                                text: root.active-conversation-is-group ? root.active-conversation-member-count == 1 ? "1 member" : root.active-conversation-member-count + " members" :
+                                    root.active-conversation-subtitle;
+                                font-size: Theme.small;
+                                font-weight: 400;
+                                color: Theme.secondary;
+                            }
+                        }
+                        if !root.active-conversation-is-group || !root.compact: HorizontalLayout {
+                            horizontal-stretch: 0;
+                            alignment: end;
+                            spacing: 6px;
+                            VerticalLayout { alignment: center; Glyph { icon: Icons.lock; size: 16px * Theme.scale; ink: Theme.muted; } }
+                            if !root.compact: Label {
+                                text: "End-to-end encrypted";
+                                font-size: Theme.small;
+                                font-weight: 450;
+                                color: Theme.muted;
+                            }
+                        }
+                        if root.active-conversation-is-group: VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Tool {
+                                    icon: Icons.users;
+                                    hint: root.drawer ? "Hide members" : "Show members";
+                                    selected: root.drawer;
+                                    clicked => { root.show-members-panel = !root.show-members-panel; }
+                                }
+                                Button {
+                                    label: "Add people";
+                                    icon: Icons.invite;
+                                    clicked => { root.invite-group(); }
+                                }
+                            }
+                        }
+                    }
+                    Rule { y: parent.height - 1px; }
+                }
+                thread := Rectangle {
+                    visible: root.in-chat;
+                    x: 0px;
+                    y: header.height;
+                    width: parent.width - (root.drawer && !root.overlay ? root.drawer-width : 0px);
+                    height: parent.height - self.y;
+                    private property <length> column: min(880px * Theme.scale, self.width - 56px);
+                    timeline := ScrollView {
+                        y: 0px;
+                        width: 100%;
+                        height: composer.y - 8px;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.visible-width;
+                        content-height: flow.preferred-height;
+                        private property <bool> following: true;
+                        property <length> bottom: min(0px, self.visible-height - self.content-height);
+                        public function latest() { following = true; self.content-y = bottom; }
+                        changed bottom => {
+                            if (following || self.content-y < bottom) { self.content-y = bottom; }
+                        }
+                        scrolled => { following = self.content-y <= bottom + 32px; }
+                        flow := VerticalLayout {
+                            y: 0px;
+                            x: (timeline.visible-width - self.width) / 2;
+                            width: thread.column;
+                            height: self.preferred-height;
+                            padding-top: 20px;
+                            padding-bottom: 12px;
+                            spacing: 12px;
+                            for message in root.messages: MessageBubble {
+                                msg: message;
+                                show-sender: root.active-conversation-is-group;
+                                download-file(id) => { root.download-file(id); }
+                                decline-file(id) => { root.decline-file(id); }
+                                cancel-download(id) => { root.cancel-download(id); }
+                                open-file-folder(path) => { root.open-file-folder(path); }
+                                copy(body) => { root.copy-text(body); }
+                            }
+                        }
+                    }
+                    if root.messages.length == 0: VerticalLayout {
+                        y: 0px;
+                        height: timeline.height;
+                        alignment: center;
+                        spacing: 10px;
+                        HorizontalLayout { alignment: center; Glyph { icon: Icons.chat; size: 36px; ink: Theme.accent; } }
+                        Label { text: "Start the conversation"; horizontal-alignment: center; font-size: Theme.title; }
+                        Note {
+                            text: "Send a message or share a file below.";
+                            horizontal-alignment: center;
+                        }
+                    }
+                    if timeline.content-y > timeline.bottom + 64px: Tool {
+                        y: timeline.height - self.height - 8px;
+                        hint: "Jump to latest";
+                        icon: Icons.down;
+                        primary: true;
+                        border-radius: self.width / 2;
+                        clicked => { timeline.latest(); }
+                    }
+                    composer := Composer {
+                        y: parent.height - self.height - 8px;
+                        width: thread.column;
+                        draft <=> root.draft-text;
+                        recipient: root.active-conversation-title;
+                        attach => { root.pick-and-send-file(); }
+                        send(text) => { timeline.latest(); root.send-message(text); }
+                    }
+                }
+                if root.drawer && root.overlay: Rectangle {
+                    y: header.height;
+                    height: parent.height - self.y;
+                    background: #08091066;
+                    TouchArea { clicked => { root.show-members-panel = false; } }
+                }
+                if root.drawer: Rectangle {
+                    x: parent.width - self.width;
+                    y: header.height;
+                    width: root.drawer-width;
+                    height: parent.height - self.y;
+                    background: Theme.panel;
+                    Rectangle { x: 0px; width: 1px; background: Theme.line; }
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            Label { text: "Members (" + root.active-conversation-member-count + ")"; horizontal-stretch: 1; }
+                            Tool {
+                                compact: true;
+                                icon: Icons.close;
+                                hint: "Close members";
+                                clicked => { root.show-members-panel = false; }
+                            }
+                        }
+                        ScrollView {
+                            horizontal-scrollbar-policy: always-off;
+                            content-width: self.visible-width;
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 3px;
+                                for person in root.active-group-members: PeerRow { peer: person; }
+                            }
+                        }
+                        Button {
+                            icon: Icons.invite;
+                            label: "Add people";
+                            clicked => { root.invite-group(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.active-modal != "": FocusScope {
+            init => { self.focus(); }
+            focus-on-tab-navigation: false;
+            width: 100%;
+            height: 100%;
+            Rectangle { background: #06080eb8; }
+            TouchArea {
+                clicked => { root.dismiss(); }
+                scroll-event(e) => { return accept; }
+            }
+            dialog := Rectangle {
+                width: min(554px * max(Theme.zoom, 0.88), root.width - 56px);
+                // Keep the tab strip at a fixed position as the dialog content changes.
+                height: min(root.height - 56px, max(self.tabbed ? 518px * Theme.scale : 0px,
+                    heading.height + tabs.height + body.preferred-height + footer.height));
+                background: Theme.panel;
+                border-radius: 19px;
+                border-width: 1px;
+                border-color: Theme.edge;
+                drop-shadow-color: #00000044;
+                drop-shadow-blur: 34px;
+                drop-shadow-offset-y: 12px;
+                private property <bool> welcome: root.active-modal == "welcome";
+                private property <bool> review: root.active-modal == "review";
+                private property <bool> waiting: root.active-modal == "waiting";
+                private property <bool> invite: root.active-modal == "invite";
+                private property <bool> group: root.active-modal == "group";
+                private property <bool> settings: root.active-modal == "settings";
+                private property <bool> network: root.active-modal == "tailscale";
+                private property <bool> join: invite && root.invite-tab == 2;
+                private property <bool> share: invite && root.invite-tab == 1;
+                private property <bool> tabbed: settings || (invite && !root.group-code);
+                private property <bool> devices: invite && root.invite-tab == 0;
+                private property <length> inset: 25px * Theme.scale;
+                function create() {
+                    if (!root.flow-busy && (root.group-add ? root.selected-count > 0 : Theme.has-content(root.new-group-name))) {
+                        root.clear-search();
+                        root.create-group(root.new-group-name);
+                    }
+                }
+                function connect() {
+                    if (Theme.has-content(root.join-invite-input)) {
+                        root.accept-invite(root.join-invite-input);
+                    }
+                }
+                function save() {
+                    if (!Theme.has-content(root.settings-username-input)) { return; }
+                    if (root.username != root.settings-username-input) {
+                        root.save-username(root.settings-username-input);
+                    }
+                    root.setting-close-to-tray = root.close-in-tray;
+                    root.setting-tray-unread-badge = root.badge;
+                    root.setting-desktop-notifications = root.notify;
+                    root.setting-notification-previews = root.previews;
+                    Theme.dark = root.dark;
+                    root.persist();
+                    root.dismiss();
+                }
+                TouchArea { scroll-event(e) => { return accept; } }
+                heading := HorizontalLayout {
+                    width: parent.width;
+                    y: 0px;
+                    height: 75px * Theme.scale;
+                    spacing: 12px;
+                    padding-left: dialog.inset;
+                    padding-right: dialog.inset - 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        Glyph {
+                            size: 24px * Theme.scale;
+                            ink: Theme.accent;
+                            icon: dialog.network ? Icons.device : dialog.group ? Icons.users :
+                                dialog.settings ? Icons.gear : root.group-code ? Icons.invite : Icons.chat;
+                        }
+                    }
+                    Label {
+                        text: dialog.network ? "Tailscale" : dialog.settings ? "Settings" :
+                            dialog.welcome ? "Welcome to TinCan" : dialog.review ? "Review invitation" :
+                            dialog.waiting ? "Connect to your friend" :
+                            dialog.group ? (root.group-add ? "Add to " + root.active-conversation-title : "New group") : root.group-code ? "Invite to " + root.active-conversation-title : "New chat";
+                        font-size: Theme.heading;
+                        horizontal-stretch: 1;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        close := Tool { enabled: !root.flow-busy; hint: "Close  ·  Esc"; icon: Icons.close; clicked => { root.dismiss(); } }
+                    }
+                }
+                tabs := Rectangle {
+                    visible: dialog.tabbed;
+                    width: parent.width - 2 * dialog.inset;
+                    y: heading.height;
+                    height: dialog.tabbed ? Theme.control + 8px : 0px;
+                    border-radius: 11px;
+                    background: Theme.rail;
+                    HorizontalLayout {
+                        padding: 4px;
+                        spacing: 3px;
+                        for i in 3: Button {
+                            horizontal-stretch: 1;
+                            quiet: true;
+                            selected: i == (dialog.settings ? root.settings-tab : root.invite-tab);
+                            label: dialog.settings ? (i == 0 ? "General" : i == 1 ? "Notifications" : "Network") :
+                                (i == 0 ? "Devices" : i == 1 ? "Invite" : "Join");
+                            clicked => {
+                                scroll.content-y = 0px;
+                                if (dialog.settings) { root.settings-tab = i; }
+                                else {
+                                    root.flow-error = "";
+                                    if (i != 1) { root.network-link = ""; }
+                                    root.invite-tab = i;
+                                    if (i != 2) { keys.focus(); }
+                                    if (i == 0) { root.refresh-tailscale(); }
+                                    if (i == 1 && root.connected) { root.request-direct-invite(); }
+                                }
+                            }
+                        }
+                    }
+                }
+                scroll := ScrollView {
+                    width: parent.width;
+                    y: tabs.y + tabs.height;
+                    height: footer.y - self.y;
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: self.visible-width;
+                    content-height: body.preferred-height;
+                    body := VerticalLayout {
+                        x: dialog.inset;
+                        y: 0px;
+                        width: scroll.visible-width - 2 * dialog.inset;
+                        height: self.preferred-height;
+                        padding-top: dialog.tabbed ? 22px : 2px;
+                        padding-bottom: 24px;
+                        spacing: 16px;
+
+                        if dialog.welcome || dialog.review: VerticalLayout {
+                            spacing: 12px;
+                            if dialog.review: Note {
+                                text: root.join-description;
+                                font-size: Theme.title;
+                                color: Theme.ink;
+                            }
+                            Note {
+                                text: dialog.welcome ?
+                                    "TinCan connects you to friends on a private Tailscale network. Choose the name they’ll see." :
+                                    root.join-has-link ?
+                                    "This link also includes a Tailscale network invitation. Only continue if you trust the sender." :
+                                    "You’ll need access to the same Tailscale network. TinCan will check for it automatically.";
+                            }
+                            Label { text: "Your display name"; }
+                            Field {
+                                value <=> root.setup-name;
+                                placeholder: "Your name";
+                                init => { self.highlight(); }
+                                submitted => { if (Theme.has-content(root.setup-name)) { root.confirm-name(); } }
+                            }
+                            Note { text: "You can change this later in Settings → General."; font-size: Theme.small; }
+                        }
+
+                        if dialog.waiting: VerticalLayout {
+                            spacing: 12px;
+                            Note { text: root.join-description; font-size: Theme.title; color: Theme.ink; }
+                            Note {
+                                text: root.flow-busy ? "Opening chat…" : root.connected ?
+                                    "Tailscale is connected, but your friend’s device isn’t visible yet. Check that you’re on the same network and ask them to check access." :
+                                    root.tailscale-summary;
+                                color: Theme.secondary;
+                            }
+                            if root.join-has-link && !root.flow-busy: VerticalLayout {
+                                spacing: 10px;
+                                Rule {}
+                                Note { text: root.link-opened ?
+                                    "Finish joining in your browser. Use the same account in the Tailscale app and select your friend’s network." :
+                                    "New to their network? Accept the invitation in your browser, then connect the Tailscale app with the same account."; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Button {
+                                        icon: Icons.external;
+                                        primary: !root.link-opened;
+                                        label: root.link-opened ? "Reopen invitation" : "Join network in browser";
+                                        clicked => { root.open-network-invite(); }
+                                    }
+                                }
+                            }
+                            if !root.join-has-link && !root.flow-busy: Note {
+                                text: "If you need network access, ask the owner for a Tailscale invitation.";
+                            }
+                            if root.tailscale-status-kind == "stopped": Note {
+                                text: "Start Tailscale on this device, then refresh.";
+                            }
+                            Rule {}
+                            Note { text: "Leave TinCan open. The chat will open automatically when your friend’s device appears."; font-size: Theme.small; }
+                        }
+
+                        if dialog.network: VerticalLayout {
+                            spacing: 16px;
+                            Label {
+                                text: root.connected ? "Connected  ·  " + root.tailscale-ip : root.tailscale-summary;
+                                color: root.connected ? Theme.success : Theme.warning;
+                                font-size: Theme.title;
+                            }
+                            Note { text: root.tailscale-details.replace-all(" · ", "\n"); }
+                            if !root.connected: Note {
+                                text: root.tailscale-status-kind == "not_installed" ?
+                                    "After installation, refresh here and sign in to join your network." :
+                                    root.tailscale-status-kind == "stopped" ?
+                                    "Start the Tailscale service on this device, then refresh." :
+                                    "TinCan uses your Tailscale network to reach other devices.";
+                            }
+                            if root.tailscale-status-kind == "not_installed": VerticalLayout {
+                                spacing: 10px;
+                                Rule {}
+                                Label { text: "Manual installation"; }
+                                Note {
+                                    text: root.tailscale-install-cmd;
+                                    font-family: "DejaVu Sans Mono";
+                                    font-size: Theme.small;
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Button {
+                                        label: "Copy command";
+                                        icon: Icons.copy;
+                                        compact: true;
+                                        clicked => { root.copy-text(root.tailscale-install-cmd); }
+                                    }
+                                }
+                            }
+                            if root.connected: HorizontalLayout {
+                                spacing: 10px;
+                                Button {
+                                    icon: Icons.copy;
+                                    label: "Copy IP";
+                                    clicked => { root.copy-text(root.tailscale-ip); }
+                                }
+                                Button {
+                                    icon: Icons.external;
+                                    label: "Manage users";
+                                    clicked => { root.open-tailscale-admin(); }
+                                }
+                            }
+                        }
+
+                        if dialog.invite && !dialog.join && !root.connected: HorizontalLayout {
+                            spacing: 12px;
+                            Note {
+                                horizontal-stretch: 1;
+                                text: "Connect Tailscale to reach other devices.";
+                            }
+                            Button { label: "Set up"; clicked => { root.setup(); } }
+                        }
+
+                        if dialog.devices && root.connected: VerticalLayout {
+                            spacing: 12px;
+                            Note { text: "Choose a device running TinCan. You don’t need an invite for devices listed here."; }
+                            if root.tailnet-devices.length == 0: VerticalLayout {
+                                spacing: 8px;
+                                padding: 18px;
+                                Label { text: "No other devices found"; horizontal-alignment: center; }
+                                Note { text: "Invite a friend or open a TinCan link."; horizontal-alignment: center; }
+                            }
+                            for device in root.tailnet-devices: HorizontalLayout {
+                                spacing: 12px;
+                                height: 54px * Theme.scale;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Glyph { icon: Icons.device; ink: device.online ? Theme.accent : Theme.muted; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 4px;
+                                    Label { text: device.host-name; }
+                                    Label {
+                                        text: device.tailscale-ip + "  ·  " + device.os + (device.online ? "" : "  ·  Offline");
+                                        font-weight: 400;
+                                        color: Theme.muted;
+                                        font-size: Theme.small;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        label: "Connect";
+                                        compact: true;
+                                        quiet: !device.online;
+                                        clicked => {
+                                            root.clear-search();
+                                            root.connect-tailnet-device(device.tailscale-ip);
+                                            root.dismiss();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if dialog.share && root.connected: VerticalLayout {
+                            spacing: 12px;
+                            SwitchRow { label: "Include a Tailscale invitation"; checked <=> root.include-network; }
+                            if root.include-network: VerticalLayout {
+                                spacing: 12px;
+                                Note { text: "For friends outside your network. In Tailscale, choose Invite external users → Copy invite link. Select Member and generate a link."; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Button {
+                                        label: "Open Tailscale users";
+                                        icon: Icons.external;
+                                        clicked => { root.open-tailscale-admin(); }
+                                    }
+                                }
+                                Field {
+                                    value <=> root.network-link;
+                                    placeholder: "Paste the Tailscale invite link";
+                                    submitted => { if (root.my-invite-code != "" && Theme.has-content(root.network-link)) { root.copy-invite-message(); } }
+                                }
+                                Note { text: "Send the combined link privately to one trusted friend. It grants access to your network."; font-size: Theme.small; }
+                            }
+                            if !root.include-network: Note {
+                                text: "Already on your network? Choose their device directly, or share a TinCan link. They can paste it in New chat → Join.";
+                            }
+                        }
+
+                        if dialog.join: VerticalLayout {
+                            spacing: 12px;
+                            Label { text: "Join a chat"; font-size: Theme.title; }
+                            Note { text: "Paste a TinCan link or code. You can set up Tailscale as you join."; }
+                            Field {
+                                placeholder: "tincan://join/…  or  tc-…";
+                                value <=> root.join-invite-input;
+                                edited(value) => { root.flow-error = ""; }
+                                init => { self.focus(); }
+                                submitted => { dialog.connect(); }
+                            }
+                        }
+
+                        if dialog.group: VerticalLayout {
+                            spacing: 12px;
+                            if !root.group-add: Label { text: "Group name"; }
+                            if !root.group-add: Field {
+                                placeholder: "Name your group";
+                                value <=> root.new-group-name;
+                                edited(value) => { root.flow-error = ""; }
+                                init => { self.focus(); }
+                                submitted => { dialog.create(); }
+                            }
+                            Rectangle { height: 3px; }
+                            Label { text: root.selected-count > 0 ? root.selected-count + " selected" : "Contacts and devices"; }
+                            Note {
+                                text: root.peers.length == 0 ? (root.group-add ?
+                                    "No other devices found. Share a link to bring someone new into this group." :
+                                    "You can create an empty group and add people later.") :
+                                    "Select friends or their devices. For a new device, ask them to open TinCan first.";
+                                font-size: Theme.small;
+                            }
+                            VerticalLayout {
+                                spacing: 3px;
+                                for person[index] in root.peers: PeerRow {
+                                    peer: person;
+                                    selectable: !root.flow-busy;
+                                    clicked => { root.toggle-peer-selected(index); }
+                                }
+                            }
+                        }
+
+                        if root.flow-error != "": Note { text: root.flow-error; color: Theme.danger; }
+
+                        if dialog.settings && root.settings-tab == 0: VerticalLayout {
+                            spacing: 12px;
+                            Label { text: "Display name"; }
+                            Field {
+                                value <=> root.settings-username-input;
+                                placeholder: "Your name";
+                                submitted => { dialog.save(); }
+                            }
+                            SwitchRow { label: "Dark mode"; checked <=> root.dark; }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Label { text: "Zoom"; horizontal-stretch: 1; }
+                                Tool {
+                                    hint: "Zoom out  ·  Ctrl −";
+                                    icon: Icons.minus;
+                                    enabled: root.setting-zoom-percent > 70;
+                                    clicked => { root.adjust-zoom(-10); }
+                                }
+                                Button {
+                                    label: root.setting-zoom-percent + "%";
+                                    clicked => { root.adjust-zoom(0); }
+                                    Tooltip { text: @markdown("Reset zoom  ·  Ctrl + 0"); }
+                                }
+                                Tool {
+                                    hint: "Zoom in  ·  Ctrl +";
+                                    icon: Icons.plus;
+                                    enabled: root.setting-zoom-percent < 160;
+                                    clicked => { root.adjust-zoom(10); }
+                                }
+                            }
+                            Rule {}
+                            HorizontalLayout {
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 5px;
+                                    Label { text: "Downloads"; }
+                                    Note { text: root.download-dir; font-size: Theme.small; }
+                                }
+                                Button { label: "Change…"; clicked => { root.choose-download-dir(); } }
+                            }
+                            Note {
+                                text: "Zoom and folder changes apply immediately.";
+                                font-size: Theme.small;
+                                color: Theme.muted;
+                            }
+                        }
+                        if dialog.settings && root.settings-tab == 1: VerticalLayout {
+                            spacing: 8px;
+                            Section { text: "MESSAGES"; }
+                            SwitchRow { label: "Desktop notifications"; checked <=> root.notify; }
+                            SwitchRow { label: "Show message previews"; checked <=> root.previews; enabled: root.notify; }
+                            Rule {}
+                            Section { text: "SYSTEM TRAY"; }
+                            SwitchRow { label: "Keep TinCan running when closed"; checked <=> root.close-in-tray; }
+                            SwitchRow { label: "Show unread count on tray icon"; checked <=> root.badge; }
+                        }
+                        if dialog.settings && root.settings-tab == 2: VerticalLayout {
+                            spacing: 12px;
+                            Label { text: "Tailscale"; }
+                            Note { text: root.tailscale-summary; }
+                            Label { text: "End-to-end encryption"; }
+                            Note { text: "Tailscale WireGuard + X25519 / ChaCha20-Poly1305"; }
+                            Rule {}
+                            Label { text: "Listening port   " + root.listen-port; }
+                            Label { text: "Peer ID"; }
+                            Note { text: root.peer-id; font-family: "DejaVu Sans Mono"; font-size: Theme.small; }
+                            HorizontalLayout {
+                                alignment: start;
+                                Button {
+                                    icon: Icons.copy;
+                                    label: "Copy peer ID";
+                                    clicked => { root.copy-text(root.peer-id); }
+                                }
+                            }
+                        }
+                    }
+                }
+                footer := Rectangle {
+                    width: parent.width;
+                    height: 80px * Theme.scale;
+                    y: parent.height - self.height;
+                    Rule { y: 0px; }
+                    HorizontalLayout {
+                        y: (parent.height - Theme.control) / 2;
+                        height: Theme.control;
+                        padding-left: dialog.inset;
+                        padding-right: dialog.inset;
+                        spacing: 10px;
+                        if dialog.welcome || dialog.network: Button {
+                            label: dialog.network ? "Join with link" : "I have an invite";
+                            quiet: true;
+                            clicked => { root.new-chat(2); }
+                        }
+                        if dialog.group && root.group-add: Button {
+                            label: "Share link";
+                            icon: Icons.invite;
+                            enabled: !root.flow-busy;
+                            clicked => { root.share-group(); scroll.content-y = 0px; }
+                        }
+                        if dialog.waiting || dialog.devices || (dialog.network && !root.connected && Theme.zoom <= 1.2): Button {
+                            label: "Refresh";
+                            icon: Icons.refresh;
+                            quiet: true;
+                            clicked => { root.refresh-tailscale(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if dialog.join || dialog.group || dialog.settings || dialog.review || dialog.waiting: Button {
+                            enabled: !root.flow-busy;
+                            label: "Cancel";
+                            quiet: true;
+                            clicked => { root.dismiss(); }
+                        }
+                        if dialog.welcome || dialog.review: Button {
+                            primary: true;
+                            label: dialog.review ? "Accept and continue" : "Continue";
+                            enabled: Theme.has-content(root.setup-name);
+                            clicked => { root.confirm-name(); }
+                        }
+                        if dialog.waiting && !root.connected && root.tailscale-status-kind != "stopped": Button {
+                            primary: !root.join-has-link || root.link-opened;
+                            label: root.tailscale-status-kind == "not_installed" ? "Install Tailscale" : "Sign in";
+                            clicked => {
+                                if (root.tailscale-status-kind == "not_installed") { root.install-tailscale(); }
+                                else { root.start-tailscale-login(); }
+                            }
+                        }
+                        if dialog.network: Button {
+                            primary: true;
+                            label: root.connected ? "New chat" : root.tailscale-status-kind == "not_installed" ?
+                                "Install Tailscale" : root.tailscale-status-kind == "needs_login" ? "Sign in" : "Close";
+                            clicked => {
+                                if (root.connected) { root.new-chat(0); }
+                                else if (root.tailscale-status-kind == "not_installed") { root.install-tailscale(); }
+                                else if (root.tailscale-status-kind == "needs_login") { root.start-tailscale-login(); }
+                                else { root.dismiss(); }
+                            }
+                        }
+                        if dialog.devices && root.connected: Button {
+                            label: "Invite someone";
+                            icon: Icons.invite;
+                            primary: true;
+                            clicked => {
+                                root.invite-tab = 1;
+                                scroll.content-y = 0px;
+                                root.request-direct-invite();
+                            }
+                        }
+                        if dialog.share && root.connected && !root.include-network: Button {
+                            label: "Copy code";
+                            icon: Icons.copy;
+                            enabled: root.my-invite-code != "";
+                            clicked => { root.copy-text(root.my-invite-code); }
+                        }
+                        if dialog.share && root.connected: Button {
+                            primary: true;
+                            label: root.include-network ? "Copy combined link" : "Copy TinCan link";
+                            icon: Icons.copy;
+                            enabled: root.my-invite-code != "" && (!root.include-network || Theme.has-content(root.network-link));
+                            clicked => { root.copy-invite-message(); }
+                        }
+                        if dialog.join: Button {
+                            primary: true;
+                            label: "Review invitation";
+                            enabled: Theme.has-content(root.join-invite-input);
+                            clicked => { dialog.connect(); }
+                        }
+                        if dialog.group: Button {
+                            primary: true;
+                            label: root.flow-busy ? "Connecting…" : root.group-add ? "Add people" : "Create group";
+                            enabled: !root.flow-busy && (root.group-add ? root.selected-count > 0 : Theme.has-content(root.new-group-name));
+                            clicked => { dialog.create(); }
+                        }
+                        if dialog.settings: Button {
+                            primary: true;
+                            label: "Save changes";
+                            enabled: Theme.has-content(root.settings-username-input);
+                            clicked => { dialog.save(); }
+                        }
+                    }
+                }
+            }
+            // Cycle back into the dialog before Tab can reach the conversation behind it.
+            FocusScope {
+                focus-on-click: false;
+                width: 1px;
+                height: 1px;
+                focus-gained(reason) => { close.focus(); }
+            }
+        }
+
+        // Keep feedback above the overlay so errors and copy confirmations stay visible.
+        if root.toast-message != "": Rectangle {
+            y: 16px;
+            width: min(toast.preferred-width, root.width - 64px, 600px * Theme.scale);
+            height: toast.preferred-height;
+            background: Theme.ink;
+            border-radius: 12px;
+            drop-shadow-blur: 20px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: #00000033;
+            toast := HorizontalLayout {
+                padding-top: 8px;
+                padding-bottom: 8px;
+                padding-left: 16px;
+                padding-right: 10px;
+                spacing: 12px;
+                Text {
+                    min-width: 0px;
+                    text: root.toast-message;
+                    color: Theme.canvas;
+                    font-size: Theme.label;
+                    font-weight: 550;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Action {
+                    width: 28px;
+                    height: 28px;
+                    description: "Dismiss notification";
+                    Glyph { icon: Icons.close; size: 16px; ink: Theme.canvas; }
+                    clicked => { root.toast-message = ""; }
+                }
+            }
+        }
+    }
+}

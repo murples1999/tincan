@@ -1,0 +1,42 @@
+export global Theme {
+    in-out property <bool> dark: true;
+    in-out property <float> zoom: 1.0;
+
+    // Let text scale fully. Bound control padding so the editor retains space at 160%.
+    out property <float> scale: clamp(zoom, 0.9, 1.23);
+    out property <length> caption: 11.5px * zoom;
+    out property <length> small: 13px * zoom;
+    out property <length> label: 14px * zoom;
+    out property <length> body: 15px * zoom;
+    out property <length> title: 18px * zoom;
+    out property <length> heading: 22px * zoom;
+    out property <length> control: 38px * scale;
+    out property <length> header: 76px * scale;
+
+    out property <color> rail: dark ? #131417 : #f3f4f7;
+    out property <color> canvas: dark ? #191a1e : #ffffff;
+    out property <color> panel: dark ? #202126 : #ffffff;
+    out property <color> field: dark ? #24252b : #f5f6f9;
+    out property <color> hover: dark ? #ffffff0e : #1020400b;
+    out property <color> pressed: dark ? #ffffff1a : #10204018;
+    out property <color> line: dark ? #303137 : #e2e5ec;
+    out property <color> edge: dark ? #404249 : #d2d5de;
+    out property <color> ink: dark ? #f4f5f9 : #191d29;
+    out property <color> secondary: dark ? #bec1cc : #505767;
+    out property <color> muted: dark ? #9498a6 : #656d7f;
+    out property <color> accent: dark ? #adc1ff : #405cc4;
+    out property <color> accent-hover: dark ? #c4d2ff : #324da9;
+    out property <color> on-accent: dark ? #152247 : #ffffff;
+    out property <color> tint: dark ? #a6baff21 : #4961cc14;
+    out property <color> selected: dark ? #262c3c : #e1e8fc;
+    out property <color> incoming: dark ? #282a30 : #f1f2f6;
+    out property <color> outgoing: dark ? #2c3650 : #e4ebff;
+    out property <color> code: dark ? #0e111b66 : #ffffffa0;
+    out property <color> success: dark ? #64d5a6 : #137951;
+    out property <color> warning: dark ? #f2d582 : #886200;
+    out property <color> danger: dark ? #ff9cae : #b12648;
+
+    public pure function has-content(value: string) -> bool {
+        return value.replace-all(" ", "").replace-all("\n", "").replace-all("\u{9}", "") != "";
+    }
+}

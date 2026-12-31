@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Register the installed binary for tincan:// links without changing browser defaults.
+set -eu
+binary=$(realpath "${1:?usage: register-links /path/to/tincan-app}")
+test -x "$binary"
+case "$binary" in *['"$%\`']*|*$'\n'*) echo "Unsupported executable path" >&2; exit 1;; esac
+dir=${XDG_DATA_HOME:-"$HOME/.local/share"}/applications
+mkdir -p "$dir"
+cat > "$dir/dev.tincan.Invitation.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=TinCan
+Comment=Open a private TinCan invitation
+Exec="$binary" --open %u
+NoDisplay=true
+Terminal=false
+MimeType=x-scheme-handler/tincan;
+DESKTOP
+update-desktop-database "$dir"

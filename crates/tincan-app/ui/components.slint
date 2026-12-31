@@ -1,0 +1,786 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Glyph, Icons } from "icons.slint";
+
+export struct ConversationItem {
+    id: string,
+    title: string,
+    initials: string,
+    preview: string,
+    time: string,
+    unread: int,
+    online: bool,
+    is-group: bool,
+    member-count: int,
+}
+
+export struct MdBlockItem {
+    kind: string, // "paragraph" | "heading" | "code" | "quote" | "bullet"
+    text: string,
+    bold: bool,
+    italic: bool,
+}
+
+export struct MessageItem {
+    id: string,
+    sender-name: string,
+    body: string,
+    blocks: [MdBlockItem],
+    time: string,
+    is-outgoing: bool,
+    delivery: string,
+    has-file: bool,
+    transfer-id: string,
+    file-name: string,
+    file-size-str: string,
+    file-status: string,
+    file-progress: float,
+    file-local-path: string,
+    file-error: string,
+}
+
+export struct PeerItem {
+    peer-id: string,
+    display-name: string,
+    initials: string,
+    tailscale-ip: string,
+    online: bool,
+    selected: bool,
+}
+
+export struct TailnetDeviceItem {
+    host-name: string,
+    tailscale-ip: string,
+    os: string,
+    online: bool,
+}
+
+// Shared focus, pointer and keyboard behavior for complete rows as well as buttons.
+export component Action inherits Rectangle {
+    in property <string> description;
+    in property <bool> enabled: true;
+    out property <bool> hovered: hit.has-hover && enabled;
+    out property <bool> pressed: hit.pressed && hovered;
+    out property <bool> focused: keys.has-focus;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: description;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: keys;
+    border-width: focused ? 1px : 0px;
+    border-color: Theme.accent;
+    border-radius: 9px;
+    background: pressed ? Theme.pressed : hovered ? Theme.hover : transparent;
+    animate background { duration: 100ms; }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    @children
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Button inherits Action {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> primary;
+    in property <bool> quiet;
+    in property <bool> selected;
+    in property <bool> compact;
+    in property <length> icon-size: (compact ? 16px : 19px) * Theme.scale;
+    private property <color> foreground: !self.enabled ? Theme.muted : primary ? Theme.on-accent :
+        selected ? Theme.accent : quiet && !self.hovered ? Theme.secondary : Theme.ink;
+    description: label;
+    height: compact ? 32px * Theme.scale : Theme.control;
+    horizontal-stretch: 0;
+    background: !self.enabled ? Theme.hover :
+        primary ? (self.pressed ? Theme.accent : self.hovered ? Theme.accent-hover : Theme.accent) :
+        selected ? Theme.tint : self.pressed ? Theme.pressed : self.hovered ? Theme.hover :
+        quiet ? transparent : Theme.field;
+    border-width: self.focused || (!quiet && !primary && !selected) ? 1px : 0px;
+    border-color: self.focused ? (primary ? Theme.ink : Theme.accent) : self.hovered ? Theme.muted : Theme.edge;
+    border-radius: compact ? 7px : 9px;
+    HorizontalLayout {
+        padding-left: root.label == "" ? 0px : root.compact ? 10px : 13px;
+        padding-right: self.padding-left;
+        alignment: center;
+        spacing: 7px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Glyph { icon: root.icon; ink: root.foreground; size: root.icon-size; }
+        }
+        if root.label != "": Text {
+            text: root.label;
+            color: root.foreground;
+            font-size: root.compact ? Theme.small : Theme.label;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component Tool inherits Button {
+    in property <string> hint;
+    description: hint;
+    quiet: true;
+    width: self.height;
+    Tooltip {
+        Rectangle {
+            background: Theme.ink;
+            border-radius: 6px;
+            HorizontalLayout {
+                padding: 8px;
+                Text { text: root.hint; color: Theme.canvas; font-size: Theme.small; }
+            }
+        }
+    }
+}
+
+export component Label inherits Text {
+    color: Theme.ink;
+    font-size: Theme.label;
+    font-weight: 600;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Note inherits Text {
+    color: Theme.secondary;
+    font-size: Theme.label;
+    min-width: 0px;
+    wrap: word-wrap;
+}
+
+export component Section inherits Text {
+    color: Theme.muted;
+    font-size: Theme.caption;
+    font-weight: 650;
+    letter-spacing: 1px;
+    vertical-alignment: center;
+}
+
+export component Rule inherits Rectangle {
+    height: 1px;
+    background: Theme.line;
+}
+
+component Editor inherits TextInput {
+    font-size: Theme.label;
+    color: Theme.ink;
+    vertical-alignment: center;
+    selection-background-color: Theme.accent;
+    selection-foreground-color: Theme.on-accent;
+    ContextMenuArea {
+        Menu {
+            MenuItem { title: "Cut"; enabled: root.has-selection; activated => { root.cut(); } }
+            MenuItem { title: "Copy"; enabled: root.has-selection; activated => { root.copy(); } }
+            MenuItem { title: "Paste"; activated => { root.focus(); root.paste(); } }
+            MenuSeparator {}
+            MenuItem { title: "Select all"; enabled: root.text != ""; activated => { root.focus(); root.select-all(); } }
+        }
+    }
+}
+
+export component Field inherits Rectangle {
+    in property <string> placeholder;
+    in property <bool> search;
+    in-out property <string> value <=> input.text;
+    callback edited(string);
+    callback submitted();
+    forward-focus: input;
+    height: 42px * Theme.scale;
+    border-radius: 10px;
+    border-color: input.has-focus ? Theme.accent : Theme.line;
+    border-width: 1px;
+    background: Theme.field;
+    animate border-color { duration: 100ms; }
+    public function highlight() { input.focus(); input.select-all(); }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 7px;
+        spacing: 8px;
+        if root.search: VerticalLayout {
+            alignment: center;
+            Glyph { icon: Icons.search; ink: input.has-focus ? Theme.accent : Theme.muted; }
+        }
+        Rectangle {
+            clip: true;
+            horizontal-stretch: 1;
+            if root.value == "": Text {
+                text: root.placeholder;
+                width: 100%;
+                height: 100%;
+                color: Theme.muted;
+                font-size: Theme.label;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            input := Editor {
+                width: 100%;
+                height: 100%;
+                single-line: true;
+                accessible-label: root.placeholder;
+                edited => { root.edited(self.text); }
+                accepted => { root.submitted(); }
+            }
+        }
+        if root.search && root.value == "" && !input.has-focus && Theme.zoom <= 1.1: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 46px;
+                height: 22px;
+                border-radius: 5px;
+                border-color: Theme.edge;
+                border-width: 1px;
+                Text {
+                    text: "Ctrl K";
+                    font-size: Theme.caption;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+        if root.search && root.value != "": VerticalLayout {
+            alignment: center;
+            Tool {
+                icon: Icons.close;
+                compact: true;
+                hint: "Clear search";
+                clicked => { root.value = ""; root.edited(""); input.focus(); }
+            }
+        }
+    }
+}
+
+export component SwitchRow inherits Action {
+    in property <string> label;
+    in-out property <bool> checked;
+    description: label;
+    accessible-role: switch;
+    accessible-checked: checked;
+    height: Theme.control;
+    opacity: self.enabled ? 1 : 0.5;
+    clicked => { checked = !checked; }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 12px;
+        Label { text: root.label; font-weight: 450; horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 36px;
+                height: 21px;
+                border-radius: 11px;
+                background: root.checked ? Theme.accent : Theme.muted;
+                animate background { duration: 120ms; }
+                Rectangle {
+                    x: root.checked ? 18px : 3px;
+                    width: 15px;
+                    height: 15px;
+                    border-radius: 8px;
+                    background: root.checked ? Theme.on-accent : Theme.panel;
+                    animate x { duration: 120ms; easing: ease-out; }
+                }
+            }
+        }
+    }
+}
+
+export component Avatar inherits Rectangle {
+    in property <string> initials;
+    in property <bool> group;
+    in property <bool> online;
+    in property <bool> presence;
+    in property <color> ring: Theme.rail;
+    in property <length> size: 42px * Theme.scale;
+    // Stable color families keep the same person recognizable across views.
+    private property <color> tint: group ? (Theme.dark ? #c8b6ff : #6648ad) :
+        initials < "G" ? (Theme.dark ? #8cdcc9 : #14694f) :
+        initials < "L" ? (Theme.dark ? #efaccd : #923962) :
+        initials < "S" ? Theme.accent : (Theme.dark ? #a7d7fa : #25668b);
+    width: size;
+    height: size;
+    border-radius: group ? size * 0.32 : size / 2;
+    background: tint.with-alpha(Theme.dark ? 0.18 : 0.13);
+    if group: Glyph { icon: Icons.users; ink: root.tint; size: root.size * 0.56; }
+    if !group: Text {
+        text: root.initials;
+        color: root.tint;
+        font-weight: 650;
+        font-size: root.size * 0.36;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if presence && !group: Rectangle {
+        width: root.size * 0.31;
+        height: self.width;
+        x: parent.width - self.width + 1px;
+        y: parent.height - self.height + 1px;
+        border-width: 2px;
+        border-radius: self.width / 2;
+        border-color: root.ring;
+        background: root.online ? Theme.success : Theme.muted;
+    }
+}
+
+export component ConversationRow inherits Action {
+    in property <ConversationItem> item;
+    in property <bool> current;
+    private property <bool> unread: item.unread > 0 && !current;
+    private property <bool> attachment: item.preview.starts-with("📎");
+    description: item.title + " " + item.preview;
+    height: max(72px * Theme.scale, 56px * Theme.zoom);
+    border-radius: 12px;
+    background: current ? Theme.selected : self.pressed ? Theme.pressed : self.hovered ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Avatar {
+                initials: root.item.initials;
+                group: root.item.is-group;
+                presence: true;
+                online: root.item.online;
+                ring: root.current ? Theme.selected : Theme.rail;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 5px;
+            HorizontalLayout {
+                spacing: 6px;
+                Label {
+                    text: root.item.title;
+                    font-size: Theme.body;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: root.item.time;
+                    color: root.unread ? Theme.accent : Theme.muted;
+                    font-size: Theme.caption;
+                    vertical-alignment: center;
+                }
+            }
+            HorizontalLayout {
+                spacing: 5px;
+                if root.attachment: VerticalLayout {
+                    alignment: center;
+                    Glyph { icon: Icons.clip; size: Theme.small; }
+                }
+                Label {
+                    text: root.attachment ? root.item.preview.replace-all("📎 ", "") :
+                        root.item.preview == "" ? "No messages yet" : root.item.preview.replace-all("\n", " ");
+                    font-size: Theme.small;
+                    font-weight: root.unread ? 550 : 400;
+                    color: root.unread || root.current ? Theme.secondary : Theme.muted;
+                    horizontal-stretch: 1;
+                }
+                if root.unread: Rectangle {
+                    height: 19px * Theme.scale;
+                    width: max(self.height, count.preferred-width + 10px);
+                    border-radius: self.height / 2;
+                    background: Theme.accent;
+                    count := Text {
+                        text: root.item.unread > 99 ? "99+" : root.item.unread;
+                        font-size: Theme.caption;
+                        color: Theme.on-accent;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component FileCard inherits VerticalLayout {
+    in property <MessageItem> msg;
+    callback download();
+    callback decline();
+    callback cancel();
+    callback reveal();
+    private property <string> name: msg.file-name.to-lowercase();
+    private property <bool> video: name.ends-with(".mov") || name.ends-with(".mp4") || name.ends-with(".mkv") || name.ends-with(".webm");
+    private property <color> tint: name.ends-with(".pdf") ? Theme.danger :
+        video ? (Theme.dark ? #c5adff : #7244bd) : Theme.accent;
+    private property <string> status: msg.file-status;
+    private property <string> detail: status == "hosting" ? "Ready to download" :
+        status == "completed" ? "Downloaded" : status == "declined" ? "Declined" :
+        status == "canceled" ? "Canceled" : status == "failed" ? "Failed" :
+        status == "downloading" ? round(msg.file-progress * 100) + "%" : "";
+    spacing: 12px;
+    HorizontalLayout {
+        spacing: 11px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 40px * Theme.scale;
+                width: self.height;
+                border-radius: 10px;
+                background: root.tint.with-alpha(0.14);
+                Glyph {
+                    icon: root.video ? Icons.film : Icons.file;
+                    size: 23px * Theme.scale;
+                    ink: root.tint;
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Text {
+                min-width: 0px;
+                text: root.msg.file-name;
+                color: Theme.ink;
+                font-size: Theme.label;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            Note {
+                text: root.msg.file-size-str + (root.detail == "" ? "" : "  ·  " + root.detail);
+                color: root.status == "failed" ? Theme.danger : Theme.secondary;
+                font-size: Theme.small;
+            }
+        }
+    }
+    if status == "downloading": Rectangle {
+        height: 5px;
+        border-radius: 3px;
+        background: Theme.edge;
+        Rectangle {
+            x: 0px;
+            height: 100%;
+            width: parent.width * clamp(root.msg.file-progress, 0, 1);
+            border-radius: 3px;
+            background: Theme.accent;
+            animate width { duration: 100ms; }
+        }
+    }
+    if status == "failed" && msg.file-error != "": Note {
+        text: root.msg.file-error;
+        font-size: Theme.small;
+        color: Theme.danger;
+    }
+    if status == "available" || status == "declined" || status == "canceled" || status == "failed": HorizontalLayout {
+        spacing: 8px;
+        Button {
+            primary: true;
+            compact: true;
+            horizontal-stretch: 1;
+            label: root.status == "failed" ? "Try again" : root.status == "canceled" ? "Resume" : "Download";
+            icon: Icons.download;
+            clicked => { root.download(); }
+        }
+        if root.status == "available": Button {
+            label: "Decline";
+            compact: true;
+            clicked => { root.decline(); }
+        }
+    }
+    if status == "downloading": Button {
+        label: "Cancel download";
+        compact: true;
+        clicked => { root.cancel(); }
+    }
+    if status == "completed" && msg.file-local-path != "": Button {
+        label: "Show in folder";
+        icon: Icons.external;
+        compact: true;
+        clicked => { root.reveal(); }
+    }
+}
+
+component MarkdownBlock inherits Rectangle {
+    in property <MdBlockItem> block;
+    private property <bool> code: block.kind == "code";
+    private property <bool> quote: block.kind == "quote";
+    private property <bool> heading: block.kind == "heading";
+    background: code ? Theme.code : transparent;
+    border-radius: 7px;
+    HorizontalLayout {
+        padding: root.code ? 9px : 0px;
+        spacing: 9px;
+        if root.quote: Rectangle { width: 3px; border-radius: 2px; background: Theme.accent; }
+        if root.block.kind == "bullet": Text {
+            text: " •";
+            color: Theme.accent;
+            font-size: Theme.body;
+            vertical-alignment: top;
+        }
+        Text {
+            min-width: 0px;
+            text: root.block.text;
+            horizontal-stretch: 1;
+            color: root.quote ? Theme.secondary : Theme.ink;
+            font-family: root.code ? "DejaVu Sans Mono" : "";
+            font-size: root.heading ? Theme.title : root.code ? Theme.small : Theme.body;
+            font-weight: root.heading ? 700 : root.block.bold ? 600 : 400;
+            font-italic: root.quote || root.block.italic;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component MessageBubble inherits VerticalLayout {
+    in property <MessageItem> msg;
+    in property <bool> show-sender;
+    callback download-file(string);
+    callback decline-file(string);
+    callback cancel-download(string);
+    callback open-file-folder(string);
+    callback copy(string);
+
+    private property <bool> sent: msg.is-outgoing;
+    spacing: 4px;
+    if show-sender && !sent: Label {
+        color: Theme.accent;
+        text: root.msg.sender-name;
+        font-size: Theme.small;
+    }
+    HorizontalLayout {
+        alignment: root.sent ? end : start;
+        bubble := Rectangle {
+            min-width: root.msg.has-file ? min(298px * Theme.zoom, root.width) : 0px;
+            max-width: root.msg.has-file ? min(298px * Theme.zoom, root.width) :
+                min(580px * Theme.zoom, root.width * (root.width < 600px ? 0.94 : 0.8));
+            border-radius: 16px;
+            border-bottom-left-radius: root.sent ? 16px : 5px;
+            border-bottom-right-radius: root.sent ? 5px : 16px;
+            background: root.sent ? Theme.outgoing : Theme.incoming;
+            VerticalLayout {
+                padding-left: 15px * Theme.scale;
+                padding-right: self.padding-left;
+                padding-top: root.msg.has-file ? 13px : 11px;
+                padding-bottom: self.padding-top;
+                spacing: 7px;
+                for blk in root.msg.blocks: MarkdownBlock { block: blk; }
+                if root.msg.has-file: FileCard {
+                    msg: root.msg;
+                    download => { root.download-file(root.msg.transfer-id); }
+                    decline => { root.decline-file(root.msg.transfer-id); }
+                    cancel => { root.cancel-download(root.msg.transfer-id); }
+                    reveal => { root.open-file-folder(root.msg.file-local-path); }
+                }
+            }
+            if !root.msg.has-file: ContextMenuArea {
+                Menu {
+                    MenuItem {
+                        title: "Copy message";
+                        activated => { root.copy(root.msg.body); }
+                    }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: root.sent ? end : start;
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 5px;
+        Text {
+            text: root.msg.time;
+            color: Theme.muted;
+            font-size: Theme.caption;
+            vertical-alignment: center;
+        }
+        if root.sent && root.msg.delivery != "": Text {
+            text: root.msg.delivery;
+            color: root.msg.delivery == "Failed" ? Theme.danger : root.msg.delivery == "Queued" ? Theme.warning : Theme.muted;
+            font-size: Theme.caption;
+            vertical-alignment: center;
+        }
+        if root.sent && (root.msg.delivery == "Delivered" || root.msg.delivery == "Sent"): VerticalLayout {
+            alignment: center;
+            Glyph {
+                icon: root.msg.delivery == "Delivered" ? Icons.delivered : Icons.check;
+                size: 15px * Theme.scale;
+                ink: Theme.accent;
+            }
+        }
+    }
+}
+
+export component Composer inherits Rectangle {
+    in-out property <string> draft <=> edit.text;
+    in property <string> recipient;
+    callback send(string);
+    callback attach();
+    forward-focus: edit;
+    private property <bool> ready: Theme.has-content(draft);
+    private property <length> line: 22px * Theme.zoom;
+    height: min(max(line, edit.preferred-height), line * 5) + 34px + 32px * Theme.scale;
+    public function restore(value: string) {
+        draft = value;
+        edit.select-all();
+        edit.clear-selection();
+    }
+    function submit() {
+        if (ready) {
+            send(draft);
+            draft = "";
+            editor.content-y = 0px;
+        }
+        edit.focus();
+    }
+
+    box := Rectangle {
+        width: 100%;
+        y: 0px;
+        height: parent.height - 32px * Theme.scale;
+        border-radius: 16px;
+        background: Theme.field;
+        border-width: 1px;
+        border-color: edit.has-focus ? Theme.accent : Theme.edge;
+        animate border-color { duration: 130ms; }
+        attach-button := Tool {
+            x: 9px;
+            icon: Icons.clip;
+            icon-size: 21px * Theme.scale;
+            hint: "Share a file";
+            clicked => { root.attach(); }
+        }
+        send-button := Tool {
+            x: parent.width - self.width - 9px;
+            icon: Icons.send;
+            icon-size: 21px * Theme.scale;
+            hint: "Send message  ·  Enter";
+            enabled: root.ready;
+            primary: true;
+            background: !self.enabled ? Theme.tint : self.hovered ? Theme.accent-hover : Theme.accent;
+            clicked => { root.submit(); }
+        }
+        editor := ScrollView {
+            x: attach-button.x + attach-button.width + 8px;
+            width: send-button.x - self.x - 8px;
+            height: parent.height - 28px;
+            content-height: max(self.height, edit.preferred-height);
+            content-width: self.visible-width;
+            horizontal-scrollbar-policy: always-off;
+            if root.draft == "": Text {
+                width: editor.visible-width;
+                height: editor.visible-height;
+                text: "Message " + root.recipient;
+                overflow: elide;
+                vertical-alignment: center;
+                font-size: Theme.body;
+                color: Theme.muted;
+            }
+            edit := Editor {
+                width: editor.visible-width - 12px;
+                height: editor.content-height;
+                page-height: editor.visible-height;
+                wrap: word-wrap;
+                single-line: false;
+                font-size: Theme.body;
+                accessible-label: "Message " + root.recipient;
+                cursor-position-changed(pos) => {
+                    if (pos.y + editor.content-y < 0px) {
+                        editor.content-y = -pos.y;
+                    } else if (pos.y + editor.content-y + root.line > editor.visible-height) {
+                        editor.content-y = max(editor.visible-height - editor.content-height, editor.visible-height - pos.y - root.line);
+                    }
+                }
+                key-pressed(e) => {
+                    if (e.text == Key.Return && !e.modifiers.shift) {
+                        root.submit();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        y: box.height;
+        height: parent.height - self.y;
+        width: 100%;
+        padding-left: 5px;
+        padding-right: 5px;
+        spacing: 6px;
+        if root.width > 400px * Theme.zoom: VerticalLayout {
+            alignment: center;
+            Glyph { icon: Icons.markdown; size: 17px * Theme.scale; ink: Theme.muted; }
+        }
+        if root.width > 400px * Theme.zoom: Text {
+            horizontal-stretch: 0;
+            text: "Markdown supported";
+            color: Theme.muted;
+            vertical-alignment: center;
+            font-size: Theme.caption;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Text {
+            text: "Enter to send     Shift + Enter for a new line";
+            color: Theme.muted;
+            vertical-alignment: center;
+            font-size: Theme.caption;
+        }
+    }
+}
+
+export component PeerRow inherits Action {
+    in property <PeerItem> peer;
+    in property <bool> selectable;
+    description: peer.display-name + " " + peer.tailscale-ip;
+    height: 60px * Theme.scale;
+    enabled: selectable;
+    background: selectable && peer.selected ? Theme.tint : self.hovered ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 11px;
+        VerticalLayout {
+            alignment: center;
+            Avatar {
+                initials: root.peer.initials;
+                presence: true;
+                online: root.peer.online;
+                size: 36px * Theme.scale;
+                ring: Theme.panel;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 3px;
+            Label { text: root.peer.display-name; }
+            Label {
+                text: (root.peer.peer-id.starts-with("device:") ? "Device  ·  " : "") + root.peer.tailscale-ip;
+                color: Theme.muted;
+                font-size: Theme.small;
+                font-weight: 400;
+            }
+        }
+        if root.selectable: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 21px;
+                height: 21px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: root.peer.selected ? Theme.accent : Theme.muted;
+                background: root.peer.selected ? Theme.accent : transparent;
+                if root.peer.selected: Glyph { icon: Icons.check; size: 15px; ink: Theme.on-accent; }
+            }
+        }
+    }
+}

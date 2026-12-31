@@ -1,0 +1,1200 @@
+mod groups;
+mod invitations;
+mod links;
+mod markdown;
+mod onboarding;
+mod tray;
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Local, Utc};
+use directories::{ProjectDirs, UserDirs};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use tincan_core::models::{
+    AppSettings, ChatMessage, ConversationKind, DeliveryStatus, TransferStatus, format_bytes,
+};
+use tincan_core::tailscale::{
+    TailscaleState, launch_automated_install, open_in_browser, recommended_install_command,
+    start_tailscale_login,
+};
+use tincan_core::{EngineEvent, TinCanEngine};
+use tokio::runtime::Runtime;
+use tracing_subscriber::EnvFilter;
+use tray::{TrayAction, TrayHandle, send_desktop_notification};
+
+slint::include_modules!();
+
+struct AppState {
+    active_conv_id: Mutex<String>,
+    search_query: Mutex<String>,
+    selected_peer_ids: Mutex<Vec<String>>,
+    settings: Mutex<AppSettings>,
+    window_visible: AtomicBool,
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    // Optional `--profile <name>` or `--demo` flag makes it easy to preview or run side-by-side.
+    let demo_mode = std::env::args().any(|a| a == "--demo");
+    let profile_override = if demo_mode {
+        Some("Demo".to_string())
+    } else {
+        parse_profile_arg()
+    };
+
+    let app_name = profile_override
+        .as_ref()
+        .map_or_else(|| "TinCan".to_string(), |p| format!("TinCan-{p}"));
+    let proj = ProjectDirs::from("dev", "tincan", &app_name).expect("project dirs");
+    let data = proj.data_dir();
+    let db_path = data.join("tincan.db");
+    let incoming = std::env::args()
+        .skip(1)
+        .find(|a| a.starts_with("tincan://"));
+    #[cfg(target_os = "linux")]
+    let Some(receiver) = links::Receiver::start(data, incoming.as_deref())? else {
+        return Ok(());
+    };
+    let rt = Arc::new(Runtime::new()?);
+    let engine = rt.block_on(async {
+        if let Some(ref custom) = profile_override {
+            let download_dir = UserDirs::new()
+                .and_then(|u| {
+                    u.download_dir()
+                        .map(|d| d.join(format!("TinCan-{}", custom)))
+                })
+                .unwrap_or_else(|| proj.data_dir().join("downloads"));
+            let eng = TinCanEngine::start_with_paths(&db_path, &download_dir, custom, None).await?;
+            if demo_mode {
+                let _ = eng.seed_demo_data().await;
+            }
+            Ok(eng)
+        } else {
+            TinCanEngine::start_default().await
+        }
+    })?;
+    let engine = Arc::new(engine);
+
+    let initial_settings = engine.load_settings().unwrap_or_default();
+    let app_state = Arc::new(AppState {
+        active_conv_id: Mutex::new(String::new()),
+        search_query: Mutex::new(String::new()),
+        selected_peer_ids: Mutex::new(Vec::new()),
+        settings: Mutex::new(initial_settings.clone()),
+        window_visible: AtomicBool::new(true),
+    });
+
+    let ui = MainWindow::new()?;
+    let ui_weak = ui.as_weak();
+
+    // Spawn system tray icon (with dynamic unread badge)
+    let tray_ui_weak = ui_weak.clone();
+    let tray_app_state = app_state.clone();
+    let tray = Arc::new(TrayHandle::spawn(move |action| {
+        let weak = tray_ui_weak.clone();
+        let state = tray_app_state.clone();
+        match action {
+            TrayAction::ShowWindow => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        state.window_visible.store(true, Ordering::Relaxed);
+                        let _ = ui.show();
+                    }
+                });
+            }
+            TrayAction::Quit => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    let _ = slint::quit_event_loop();
+                });
+            }
+        }
+    }));
+
+    // Close-to-tray behavior (enabled by default, configurable in Settings)
+    {
+        let close_state = app_state.clone();
+        let has_tray = tray.is_some();
+        ui.window().on_close_requested(move || {
+            let close_to_tray = close_state.settings.lock().unwrap().close_to_tray;
+            if close_to_tray && has_tray {
+                close_state.window_visible.store(false, Ordering::Relaxed);
+                CloseRequestResponse::HideWindow
+            } else {
+                let _ = slint::quit_event_loop();
+                CloseRequestResponse::HideWindow
+            }
+        });
+    }
+
+    // Populate initial state
+    let initial_profile = rt.block_on(engine.profile());
+    let initial_ts = rt.block_on(engine.tailscale_state());
+    ui.set_username(initial_profile.display_name.clone().into());
+    ui.set_peer_id(initial_profile.peer_id.clone().into());
+    ui.set_listen_port(initial_profile.listen_port as i32);
+    ui.set_local_preview(profile_override.is_some());
+    ui.set_download_dir(initial_profile.download_dir.clone().into());
+    ui.set_tailscale_install_cmd(recommended_install_command().into());
+    apply_settings_to_ui(&ui, &initial_settings);
+    apply_tailscale_to_ui(&ui, &initial_ts, &engine);
+    update_tray_unread(&tray, &engine, &app_state);
+
+    if !demo_mode && !data.join("name-chosen").exists() && engine.list_conversations()?.is_empty() {
+        ui.set_setup_name(ui.get_username());
+        ui.set_active_modal("welcome".into());
+    } else if !initial_ts.is_connected() && profile_override.is_none() {
+        ui.set_active_modal("tailscale".into());
+    }
+
+    // If in demo mode, auto-select the first conversation so the chat view is immediately populated.
+    if demo_mode {
+        if let Ok(convs) = engine.list_conversations() {
+            if let Some(first) = convs.first() {
+                *app_state.active_conv_id.lock().unwrap() = first.id.clone();
+                ui.set_active_conversation_id(first.id.clone().into());
+            }
+        }
+    }
+
+    refresh_conversations_ui(&ui, &engine, &app_state);
+    refresh_peers_ui(&ui, &engine, &app_state);
+    refresh_active_messages_ui(&ui, &engine, &app_state);
+
+    // Subscribe to background engine events and push updates to Slint UI thread.
+    {
+        let mut rx = engine.subscribe();
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        let tray = tray.clone();
+        let rt_bg = rt.clone();
+        rt.spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(EngineEvent::TailscaleUpdated(ts)) => {
+                        let e = engine.clone();
+                        let state = app_state.clone();
+                        let weak = ui_weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                apply_tailscale_to_ui(&ui, &ts, &e);
+                                refresh_peers_ui(&ui, &e, &state);
+                            }
+                        });
+                    }
+                    Ok(EngineEvent::PeersUpdated) => {
+                        let weak = ui_weak.clone();
+                        let engine = engine.clone();
+                        let app_state = app_state.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                refresh_peers_ui(&ui, &engine, &app_state);
+                                refresh_conversations_ui(&ui, &engine, &app_state);
+                            }
+                        });
+                    }
+                    Ok(EngineEvent::ConversationsUpdated) => {
+                        let weak = ui_weak.clone();
+                        let engine = engine.clone();
+                        let app_state = app_state.clone();
+                        let tray = tray.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                refresh_conversations_ui(&ui, &engine, &app_state);
+                                refresh_active_messages_ui(&ui, &engine, &app_state);
+                                if ui.get_group_add() {
+                                    refresh_peers_ui(&ui, &engine, &app_state);
+                                }
+                                update_tray_unread(&tray, &engine, &app_state);
+                            }
+                        });
+                    }
+                    Ok(EngineEvent::MessageReceived {
+                        conversation_id,
+                        sender_name,
+                        preview,
+                        incoming,
+                    }) => {
+                        let weak = ui_weak.clone();
+                        let engine = engine.clone();
+                        let app_state = app_state.clone();
+                        let tray = tray.clone();
+
+                        // Fire desktop notification for incoming messages when enabled
+                        if incoming {
+                            let settings = app_state.settings.lock().unwrap().clone();
+                            let active = app_state.active_conv_id.lock().unwrap().clone();
+                            let visible = app_state.window_visible.load(Ordering::Relaxed);
+                            if settings.desktop_notifications
+                                && (!visible || active != conversation_id)
+                            {
+                                let title =
+                                    sender_name.unwrap_or_else(|| "New TinCan Message".to_string());
+                                let body = if settings.notification_previews {
+                                    preview.unwrap_or_else(|| "New encrypted message".to_string())
+                                } else {
+                                    "New encrypted message".to_string()
+                                };
+                                send_desktop_notification(&title, &body);
+                            }
+                        }
+
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                let active = app_state.active_conv_id.lock().unwrap().clone();
+                                let visible = app_state.window_visible.load(Ordering::Relaxed);
+                                if visible && active == conversation_id {
+                                    let _ = engine.mark_conversation_read(&conversation_id);
+                                }
+                                refresh_conversations_ui(&ui, &engine, &app_state);
+                                if active == conversation_id {
+                                    refresh_active_messages_ui(&ui, &engine, &app_state);
+                                }
+                                update_tray_unread(&tray, &engine, &app_state);
+                            }
+                        });
+                    }
+                    Ok(EngineEvent::TransferUpdated { .. }) => {
+                        let weak = ui_weak.clone();
+                        let engine = engine.clone();
+                        let app_state = app_state.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                refresh_active_messages_ui(&ui, &engine, &app_state);
+                            }
+                        });
+                    }
+                    Ok(EngineEvent::Notice(msg)) => {
+                        show_toast(&ui_weak, &rt_bg, msg);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    // ==================== UI CALLBACKS ====================
+
+    // Select conversation
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        let tray = tray.clone();
+        ui.on_select_conversation(move |conv_id| {
+            let cid = conv_id.to_string();
+            *app_state.active_conv_id.lock().unwrap() = cid.clone();
+            let _ = engine.mark_conversation_read(&cid);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_active_conversation_id(conv_id);
+                refresh_conversations_ui(&ui, &engine, &app_state);
+                refresh_active_messages_ui(&ui, &engine, &app_state);
+                update_tray_unread(&tray, &engine, &app_state);
+            }
+        });
+    }
+
+    // Search conversations
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        ui.on_search_changed(move |query| {
+            *app_state.search_query.lock().unwrap() = query.to_string();
+            if let Some(ui) = ui_weak.upgrade() {
+                refresh_conversations_ui(&ui, &engine, &app_state);
+            }
+        });
+    }
+
+    // Send text message
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        let rt = rt.clone();
+        ui.on_send_message(move |text| {
+            let conv_id = app_state.active_conv_id.lock().unwrap().clone();
+            if conv_id.is_empty() {
+                return;
+            }
+            let body = text.to_string();
+            let engine = engine.clone();
+            let weak = ui_weak.clone();
+            let rt_toast = rt.clone();
+            rt.spawn(async move {
+                if let Err(err) = engine.send_text(&conv_id, &body).await {
+                    show_toast(&weak, &rt_toast, format!("Send failed: {}", err));
+                }
+            });
+        });
+    }
+
+    // Attach & offer unlimited-size file (streams on demand per recipient)
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        let rt = rt.clone();
+        ui.on_pick_and_send_file(move || {
+            let conv_id = app_state.active_conv_id.lock().unwrap().clone();
+            if conv_id.is_empty() {
+                return;
+            }
+            let engine = engine.clone();
+            let weak = ui_weak.clone();
+            let rt_toast = rt.clone();
+            rt.spawn(async move {
+                if let Some(handle) = rfd::AsyncFileDialog::new()
+                    .set_title("Share File over TinCan (Unlimited Size)")
+                    .pick_file()
+                    .await
+                {
+                    let path = handle.path().to_path_buf();
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "file".into());
+                    show_toast(&weak, &rt_toast, format!("Preparing {}…", name));
+                    match engine.offer_file(&conv_id, path).await {
+                        Ok(_) => show_toast(
+                            &weak,
+                            &rt_toast,
+                            format!("Shared {} (recipients choose to download)", name),
+                        ),
+                        Err(err) => {
+                            show_toast(&weak, &rt_toast, format!("File share error: {}", err))
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // Download file on demand
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let rt = rt.clone();
+        ui.on_download_file(move |transfer_id| {
+            let tid = transfer_id.to_string();
+            let engine = engine.clone();
+            let weak = ui_weak.clone();
+            let rt_toast = rt.clone();
+            rt.spawn(async move {
+                if let Err(err) = engine.download_file(&tid).await {
+                    show_toast(&weak, &rt_toast, format!("Download error: {}", err));
+                }
+            });
+        });
+    }
+
+    // Decline file individually
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let rt = rt.clone();
+        ui.on_decline_file(move |transfer_id| {
+            let _ = engine.decline_file(&transfer_id);
+            show_toast(&ui_weak, &rt, "File declined".into());
+        });
+    }
+
+    // Cancel active download
+    {
+        let engine = engine.clone();
+        let rt = rt.clone();
+        ui.on_cancel_download(move |transfer_id| {
+            let tid = transfer_id.to_string();
+            let engine = engine.clone();
+            rt.spawn(async move {
+                engine.cancel_download(&tid).await;
+            });
+        });
+    }
+
+    // Open downloaded file folder
+    {
+        let ui_weak = ui_weak.clone();
+        let rt = rt.clone();
+        ui.on_open_file_folder(move |path_str| {
+            let p = PathBuf::from(path_str.to_string());
+            let dir = p.parent().unwrap_or(&p).to_path_buf();
+            if let Err(err) = open_folder_in_os(&dir) {
+                show_toast(&ui_weak, &rt, format!("Could not open folder: {}", err));
+            }
+        });
+    }
+
+    // On X11 the clipboard owner must stay alive after the callback returns.
+    {
+        let clipboard = std::cell::RefCell::new(None);
+        let weak = ui_weak.clone();
+        let rt = rt.clone();
+        ui.on_copy_text(move |text| {
+            let mut slot = clipboard.borrow_mut();
+            let result = (|| {
+                if slot.is_none() {
+                    *slot = Some(arboard::Clipboard::new()?);
+                }
+                slot.as_mut().unwrap().set_text(text.to_string())
+            })();
+            match result {
+                Ok(_) => show_toast(&weak, &rt, "Copied to clipboard".into()),
+                Err(err) => show_toast(&weak, &rt, format!("Clipboard error: {err}")),
+            }
+        });
+    }
+
+    {
+        let weak = ui_weak.clone();
+        ui.on_copy_invite_message(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            match invitations::link(&ui.get_my_invite_code(), &ui.get_network_link()) {
+                Ok(link) => {
+                    ui.set_flow_error("".into());
+                    ui.invoke_copy_text(link.into());
+                }
+                Err(err) => ui.set_flow_error(err.to_string().into()),
+            }
+        });
+    }
+
+    // Open Tailscale Users invite page in browser
+    {
+        let ui_weak = ui_weak.clone();
+        let rt = rt.clone();
+        ui.on_open_tailscale_admin(move || {
+            // The Slint callback runs outside Tokio, but the browser launcher spawns a Tokio child.
+            let _guard = rt.enter();
+            match open_in_browser("https://login.tailscale.com/admin/users") {
+                Ok(_) => show_toast(&ui_weak, &rt, "Opened Tailscale Users page".into()),
+                Err(err) => show_toast(&ui_weak, &rt, format!("Browser error: {}", err)),
+            }
+        });
+    }
+
+    // One-click connect to a device already on your Tailscale tailnet
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        let rt = rt.clone();
+        ui.on_connect_tailnet_device(move |ip| {
+            let ip_str = ip.to_string();
+            let engine = engine.clone();
+            let app_state = app_state.clone();
+            let weak = ui_weak.clone();
+            let rt_toast = rt.clone();
+            show_toast(&weak, &rt_toast, format!("Connecting to {}…", ip_str));
+            rt.spawn(async move {
+                match groups::connect(&engine, &ip_str).await {
+                    Ok(conv) => {
+                        *app_state.active_conv_id.lock().unwrap() = conv.id.clone();
+                        let cid = conv.id.clone();
+                        let title = conv.title.clone();
+                        let weak2 = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak2.upgrade() {
+                                ui.set_active_conversation_id(cid.into());
+                                refresh_conversations_ui(&ui, &engine, &app_state);
+                                refresh_peers_ui(&ui, &engine, &app_state);
+                                refresh_active_messages_ui(&ui, &engine, &app_state);
+                            }
+                        });
+                        show_toast(&weak, &rt_toast, format!("Connected to {}!", title));
+                    }
+                    Err(err) => show_toast(&weak, &rt_toast, format!("{}", err)),
+                }
+            });
+        });
+    }
+
+    // Generate direct invite code
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let rt = rt.clone();
+        ui.on_request_direct_invite(move || {
+            let engine = engine.clone();
+            let weak = ui_weak.clone();
+            let rt_toast = rt.clone();
+            rt.spawn(async move {
+                match engine.generate_direct_invite().await {
+                    Ok(code) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade().filter(|ui| !ui.get_group_code()) {
+                                ui.set_my_invite_code(code.into());
+                            }
+                        });
+                    }
+                    Err(err) => show_toast(&weak, &rt_toast, format!("Invite error: {}", err)),
+                }
+            });
+        });
+    }
+
+    // Generate group invite code
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        let rt = rt.clone();
+        ui.on_request_group_invite(move || {
+            let conv_id = app_state.active_conv_id.lock().unwrap().clone();
+            let engine = engine.clone();
+            let weak = ui_weak.clone();
+            let rt_toast = rt.clone();
+            rt.spawn(async move {
+                match engine.generate_group_invite(&conv_id).await {
+                    Ok(code) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade().filter(|ui| {
+                                ui.get_group_code()
+                                    && ui.get_active_conversation_id().as_str() == conv_id
+                            }) {
+                                ui.set_my_invite_code(code.into());
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        show_toast(&weak, &rt_toast, format!("Group invite error: {}", err))
+                    }
+                }
+            });
+        });
+    }
+
+    onboarding::wire(&ui, &engine, &app_state, &rt, data);
+    groups::wire(&ui, &engine, &app_state, &rt, &db_path);
+
+    // Save username
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let rt = rt.clone();
+        ui.on_save_username(move |name| {
+            let trimmed = name.trim().to_string();
+            let engine = engine.clone();
+            let weak = ui_weak.clone();
+            let rt_toast = rt.clone();
+            rt.spawn(async move {
+                match engine.set_display_name(&trimmed).await {
+                    Ok(_) => {
+                        let weak2 = weak.clone();
+                        let t2 = trimmed.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak2.upgrade() {
+                                ui.set_username(t2.into());
+                            }
+                        });
+                    }
+                    Err(err) => show_toast(&weak, &rt_toast, format!("{}", err)),
+                }
+            });
+        });
+    }
+
+    // Save persisted app settings (tray, notifications, theme)
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        let tray = tray.clone();
+        let rt = rt.clone();
+        ui.on_save_settings(
+            move |close_to_tray,
+                  tray_unread_badge,
+                  desktop_notifications,
+                  notification_previews,
+                  dark_mode| {
+                let current_zoom = app_state.settings.lock().unwrap().zoom_percent;
+                let updated = AppSettings {
+                    close_to_tray,
+                    tray_unread_badge,
+                    desktop_notifications,
+                    notification_previews,
+                    dark_mode,
+                    zoom_percent: current_zoom,
+                };
+                *app_state.settings.lock().unwrap() = updated.clone();
+                if let Err(err) = engine.save_settings(&updated) {
+                    show_toast(&ui_weak, &rt, format!("Failed to save settings: {}", err));
+                } else {
+                    update_tray_unread(&tray, &engine, &app_state);
+                    show_toast(&ui_weak, &rt, "Settings saved".into());
+                }
+            },
+        );
+    }
+
+    // Zoom in/out/reset (Ctrl + = / - / 0) and persist immediately
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        let rt = rt.clone();
+        ui.on_adjust_zoom(move |delta| {
+            let updated = {
+                let mut guard = app_state.settings.lock().unwrap();
+                let next = if delta == 0 {
+                    100
+                } else {
+                    ((guard.zoom_percent as i32) + delta).clamp(70, 160) as u32
+                };
+                guard.zoom_percent = next;
+                guard.clone()
+            };
+            let _ = engine.save_settings(&updated);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_setting_zoom_percent(updated.zoom_percent as i32);
+                ui.global::<Theme>()
+                    .set_zoom(updated.zoom_percent as f32 / 100.0);
+            }
+            show_toast(&ui_weak, &rt, format!("Zoom: {}%", updated.zoom_percent));
+        });
+    }
+
+    // Choose download folder
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let rt = rt.clone();
+        ui.on_choose_download_dir(move || {
+            let engine = engine.clone();
+            let weak = ui_weak.clone();
+            let rt_toast = rt.clone();
+            rt.spawn(async move {
+                if let Some(folder) = rfd::AsyncFileDialog::new()
+                    .set_title("Select TinCan Downloads Folder")
+                    .pick_folder()
+                    .await
+                {
+                    let dir_str = folder.path().to_string_lossy().to_string();
+                    if engine.set_download_dir(&dir_str).await.is_ok() {
+                        let weak2 = weak.clone();
+                        let d2 = dir_str.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak2.upgrade() {
+                                ui.set_download_dir(d2.into());
+                            }
+                        });
+                        show_toast(&weak, &rt_toast, "Downloads folder updated".into());
+                    }
+                }
+            });
+        });
+    }
+
+    // The engine publishes TailscaleUpdated even if the status is unchanged.
+    {
+        let engine = engine.clone();
+        let rt = rt.clone();
+        ui.on_refresh_tailscale(move || {
+            let engine = engine.clone();
+            rt.spawn(async move {
+                engine.refresh_tailscale().await;
+            });
+        });
+    }
+
+    // Start Tailscale login
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let rt = rt.clone();
+        ui.on_start_tailscale_login(move || {
+            let weak = ui_weak.clone();
+            let engine = engine.clone();
+            let rt_toast = rt.clone();
+            rt.spawn(async move {
+                match start_tailscale_login().await {
+                    Ok(msg) => {
+                        let feedback = if msg.contains("https://") {
+                            "Finish signing in to Tailscale in your browser.".to_string()
+                        } else {
+                            msg
+                        };
+                        show_toast(&weak, &rt_toast, feedback);
+                        engine.refresh_tailscale().await;
+                    }
+                    Err(err) => show_toast(&weak, &rt_toast, format!("{}", err)),
+                }
+            });
+        });
+    }
+
+    // Automated / guided Tailscale install
+    {
+        let ui_weak = ui_weak.clone();
+        let rt = rt.clone();
+        ui.on_install_tailscale(move || {
+            let weak = ui_weak.clone();
+            let rt_toast = rt.clone();
+            rt.spawn(async move {
+                match launch_automated_install().await {
+                    Ok(msg) => show_toast(&weak, &rt_toast, msg),
+                    Err(err) => show_toast(&weak, &rt_toast, format!("Install error: {}", err)),
+                }
+            });
+        });
+    }
+
+    if let Some(input) = incoming {
+        onboarding::open_link(&ui, &input);
+    }
+    #[cfg(target_os = "linux")]
+    let _links_timer = {
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(300),
+            move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    if ui.get_flow_busy() {
+                        return;
+                    }
+                    if let Some(input) = receiver.receive() {
+                        let _ = ui.show();
+                        app_state.window_visible.store(true, Ordering::Relaxed);
+                        if !input.is_empty()
+                            && input.as_str() != ui.get_join_invite_input().as_str()
+                        {
+                            onboarding::open_link(&ui, &input);
+                        }
+                    }
+                }
+            },
+        );
+        timer
+    };
+
+    // Run Slint event loop (stays alive when hidden to tray until explicitly quit!)
+    ui.show()?;
+    slint::run_event_loop_until_quit()?;
+    Ok(())
+}
+
+fn parse_profile_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--profile" {
+            return args.next();
+        }
+    }
+    None
+}
+
+fn apply_settings_to_ui(ui: &MainWindow, s: &AppSettings) {
+    ui.set_setting_close_to_tray(s.close_to_tray);
+    ui.set_setting_tray_unread_badge(s.tray_unread_badge);
+    ui.set_setting_desktop_notifications(s.desktop_notifications);
+    ui.set_setting_notification_previews(s.notification_previews);
+    ui.set_setting_zoom_percent(s.zoom_percent as i32);
+    ui.global::<Theme>().set_dark(s.dark_mode);
+    ui.global::<Theme>().set_zoom(s.zoom_percent as f32 / 100.0);
+}
+
+fn update_tray_unread(tray: &Option<TrayHandle>, engine: &TinCanEngine, state: &AppState) {
+    if let Some(t) = tray {
+        let count = engine.total_unread_count();
+        let show_badge = state.settings.lock().unwrap().tray_unread_badge;
+        t.set_unread(count, show_badge);
+    }
+}
+
+fn apply_tailscale_to_ui(ui: &MainWindow, ts: &TailscaleState, engine: &TinCanEngine) {
+    let old_ip = ui.get_tailscale_ip();
+    ui.set_tailscale_summary(ts.summary().into());
+    if !ts.is_connected() {
+        ui.set_tailnet_devices(ModelRc::default());
+    }
+    match ts {
+        TailscaleState::Connected {
+            self_ip,
+            dns_name,
+            hostname,
+            tailnet_name,
+            peers,
+            ..
+        } => {
+            ui.set_tailscale_status_kind("connected".into());
+            ui.set_tailscale_ip(self_ip.clone().into());
+            let online_count = peers.iter().filter(|p| p.online).count();
+            let details = format!(
+                "Device: {} · Tailnet: {} · MagicDNS: {} · {} tailnet peer(s) online",
+                hostname,
+                tailnet_name.as_deref().unwrap_or("Active"),
+                dns_name.as_deref().unwrap_or("N/A"),
+                online_count
+            );
+            let known = engine.list_peers().unwrap_or_default();
+            let devices: Vec<TailnetDeviceItem> = peers
+                .iter()
+                .map(|p| TailnetDeviceItem {
+                    host_name: known
+                        .iter()
+                        .find(|contact| {
+                            contact.tailscale_ip == p.tailscale_ip
+                                && contact.peer_id != ui.get_peer_id().as_str()
+                        })
+                        .filter(|contact| contact.display_name != p.host_name)
+                        .map(|contact| format!("{}  ·  {}", contact.display_name, p.host_name))
+                        .unwrap_or_else(|| p.host_name.clone())
+                        .into(),
+                    tailscale_ip: p.tailscale_ip.clone().into(),
+                    os: p.os.clone().into(),
+                    online: p.online,
+                })
+                .collect();
+            ui.set_tailnet_devices(ModelRc::from(Rc::new(VecModel::from(devices))));
+            ui.set_tailscale_details(details.into());
+        }
+        TailscaleState::NeedsLogin { auth_url, .. } => {
+            ui.set_tailscale_status_kind("needs_login".into());
+            ui.set_tailscale_ip("".into());
+
+            let details = if auth_url.is_some() {
+                "Tailscale is installed and ready — click Sign In to authenticate in your browser."
+            } else {
+                "Tailscale is installed but signed out. Click Sign In to connect to your tailnet."
+            };
+            ui.set_tailscale_details(details.into());
+        }
+        TailscaleState::DaemonStopped { details, .. } => {
+            ui.set_tailscale_status_kind("stopped".into());
+            ui.set_tailscale_ip("".into());
+            ui.set_tailscale_details(
+                format!(
+                    "Tailscale is installed, but its background service isn't running ({}).",
+                    details
+                )
+                .into(),
+            );
+        }
+        TailscaleState::NotInstalled => {
+            ui.set_tailscale_status_kind("not_installed".into());
+            ui.set_tailscale_ip("".into());
+            ui.set_tailscale_details(
+                "Tailscale wasn't detected on this device. Click Install Tailscale below for a quick automated setup."
+                    .into(),
+            );
+        }
+    }
+    if ui.get_active_modal() == "waiting" {
+        ui.invoke_check_join();
+    }
+    if old_ip != ui.get_tailscale_ip()
+        && ui.get_active_modal() == "invite"
+        && ui.get_invite_tab() == 1
+    {
+        ui.set_my_invite_code("".into());
+        ui.set_network_link("".into());
+        if ts.is_connected() {
+            if ui.get_group_code() {
+                ui.invoke_request_group_invite();
+            } else {
+                ui.invoke_request_direct_invite();
+            }
+        }
+    }
+}
+
+fn refresh_conversations_ui(ui: &MainWindow, engine: &TinCanEngine, state: &AppState) {
+    let query = state.search_query.lock().unwrap().to_lowercase();
+    let active_id = state.active_conv_id.lock().unwrap().clone();
+    let peers = engine.list_peers().unwrap_or_default();
+    let convs = engine.list_conversations().unwrap_or_default();
+
+    let mut items = Vec::new();
+    for conv in &convs {
+        if !query.is_empty() && !conv.title.to_lowercase().contains(&query) {
+            continue;
+        }
+        let is_group = conv.kind == ConversationKind::Group;
+        let online = conv
+            .member_ids
+            .iter()
+            .any(|id| peers.iter().any(|p| &p.peer_id == id && p.online));
+
+        if conv.id == active_id {
+            ui.set_active_conversation_title(conv.title.clone().into());
+            ui.set_active_conversation_initials(initials(&conv.title).into());
+            ui.set_active_conversation_is_group(is_group);
+            ui.set_active_conversation_online(online);
+            ui.set_active_conversation_member_count(conv.member_ids.len() as i32);
+
+            if is_group {
+                let mut group_members = Vec::new();
+                // Include self first
+                let self_name = ui.get_username().to_string();
+                let self_ip = ui.get_tailscale_ip().to_string();
+                let self_pid = ui.get_peer_id().to_string();
+                group_members.push(PeerItem {
+                    peer_id: self_pid.clone().into(),
+                    display_name: format!("{} (You)", self_name).into(),
+                    initials: initials(&self_name).into(),
+                    tailscale_ip: if self_ip.is_empty() {
+                        "Local".into()
+                    } else {
+                        self_ip.into()
+                    },
+                    online: true,
+                    selected: false,
+                });
+                for mid in &conv.member_ids {
+                    if mid == &self_pid {
+                        continue;
+                    }
+                    if let Some(p) = peers.iter().find(|p| &p.peer_id == mid) {
+                        group_members.push(PeerItem {
+                            peer_id: p.peer_id.clone().into(),
+                            display_name: p.display_name.clone().into(),
+                            initials: initials(&p.display_name).into(),
+                            tailscale_ip: p.tailscale_ip.clone().into(),
+                            online: p.online,
+                            selected: false,
+                        });
+                    }
+                }
+                ui.set_active_group_members(ModelRc::from(Rc::new(VecModel::from(group_members))));
+            } else {
+                ui.set_show_members_panel(false);
+            }
+
+            let subtitle = if is_group {
+                format!(
+                    "{} members · End-to-End Encrypted Group",
+                    conv.member_ids.len()
+                )
+            } else if let Some(peer) = conv
+                .member_ids
+                .iter()
+                .find_map(|id| peers.iter().find(|p| &p.peer_id == id))
+            {
+                let status = if peer.online {
+                    "Online"
+                } else {
+                    "Offline (messages queue locally)"
+                };
+                format!("{} · {}", status, peer.tailscale_ip)
+            } else {
+                "Direct Message".into()
+            };
+            ui.set_active_conversation_subtitle(subtitle.into());
+        }
+
+        items.push(ConversationItem {
+            id: conv.id.clone().into(),
+            title: conv.title.clone().into(),
+            initials: initials(&conv.title).into(),
+            preview: conv.last_message_preview.clone().into(),
+            time: format_short_time(conv.updated_at).into(),
+            unread: conv.unread_count as i32,
+            online,
+            is_group,
+            member_count: conv.member_ids.len() as i32,
+        });
+    }
+
+    let model = Rc::new(VecModel::from(items));
+    ui.set_conversations(ModelRc::from(model));
+}
+
+fn refresh_peers_ui(ui: &MainWindow, engine: &TinCanEngine, state: &AppState) {
+    let mut selected = state.selected_peer_ids.lock().unwrap();
+    let mut items: Vec<PeerItem> = engine
+        .list_peers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.peer_id != ui.get_peer_id().as_str())
+        .map(|p| PeerItem {
+            selected: false,
+            initials: initials(&p.display_name).into(),
+            peer_id: p.peer_id.into(),
+            display_name: p.display_name.into(),
+            tailscale_ip: p.tailscale_ip.into(),
+            online: p.online,
+        })
+        .collect();
+    for device in ui.get_tailnet_devices().iter() {
+        let key = format!("device:{}", device.tailscale_ip);
+        if let Some(known) = items.iter().find(|p| p.tailscale_ip == device.tailscale_ip) {
+            // The handshake may finish before a second selected device responds.
+            for id in selected.iter_mut().filter(|id| **id == key) {
+                *id = known.peer_id.to_string();
+            }
+        } else {
+            items.push(PeerItem {
+                selected: false,
+                initials: initials(&device.host_name).into(),
+                peer_id: key.into(),
+                display_name: device.host_name,
+                tailscale_ip: device.tailscale_ip,
+                online: device.online,
+            });
+        }
+    }
+    if ui.get_group_add() {
+        let members = ui.get_active_group_members();
+        items.retain(|p| !members.iter().any(|m| m.peer_id == p.peer_id));
+    }
+    selected.retain(|id| items.iter().any(|p| p.peer_id.as_str() == id));
+    for item in &mut items {
+        item.selected = selected.iter().any(|id| id == item.peer_id.as_str());
+    }
+    ui.set_selected_count(selected.len() as i32);
+    drop(selected);
+    ui.set_peers(ModelRc::from(Rc::new(VecModel::from(items))));
+}
+
+fn refresh_active_messages_ui(ui: &MainWindow, engine: &TinCanEngine, state: &AppState) {
+    let active_id = state.active_conv_id.lock().unwrap().clone();
+    if active_id.is_empty() {
+        return;
+    }
+    let msgs = engine.list_messages(&active_id).unwrap_or_default();
+    let items: Vec<MessageItem> = msgs.into_iter().map(chat_msg_to_ui).collect();
+    ui.set_messages(ModelRc::from(Rc::new(VecModel::from(items))));
+}
+
+fn chat_msg_to_ui(m: ChatMessage) -> MessageItem {
+    let delivery = match m.delivery {
+        DeliveryStatus::Queued => "Queued",
+        DeliveryStatus::Sent => "Sent",
+        DeliveryStatus::Delivered => "Delivered",
+        DeliveryStatus::Failed => "Failed",
+    };
+
+    let md_blocks: Vec<MdBlockItem> = if m.file_offer.is_some() {
+        Vec::new()
+    } else {
+        markdown::parse_markdown_blocks(&m.body)
+            .into_iter()
+            .map(|b| MdBlockItem {
+                kind: b.kind.into(),
+                text: b.text.into(),
+                bold: b.bold,
+                italic: b.italic,
+            })
+            .collect()
+    };
+    let blocks_model = ModelRc::from(Rc::new(VecModel::from(md_blocks)));
+
+    if let Some(offer) = m.file_offer {
+        let status_str = match offer.status {
+            TransferStatus::Available => "available",
+            TransferStatus::Downloading => "downloading",
+            TransferStatus::Completed => "completed",
+            TransferStatus::Declined => "declined",
+            TransferStatus::Canceled => "canceled",
+            TransferStatus::Failed => "failed",
+            TransferStatus::Hosting => "hosting",
+        };
+        let progress = if offer.file_size == 0 {
+            1.0
+        } else {
+            (offer.bytes_transferred as f64 / offer.file_size as f64).clamp(0.0, 1.0) as f32
+        };
+        MessageItem {
+            id: m.id.into(),
+            sender_name: m.sender_name.into(),
+            body: m.body.into(),
+            blocks: blocks_model,
+            time: format_short_time(m.timestamp).into(),
+            is_outgoing: m.is_outgoing,
+            delivery: delivery.into(),
+            has_file: true,
+            transfer_id: offer.transfer_id.into(),
+            file_name: offer.file_name.into(),
+            file_size_str: format_bytes(offer.file_size).into(),
+            file_status: status_str.into(),
+            file_progress: progress,
+            file_local_path: offer.local_path.unwrap_or_default().into(),
+            file_error: offer.error_message.unwrap_or_default().into(),
+        }
+    } else {
+        MessageItem {
+            id: m.id.into(),
+            sender_name: m.sender_name.into(),
+            body: m.body.into(),
+            blocks: blocks_model,
+            time: format_short_time(m.timestamp).into(),
+            is_outgoing: m.is_outgoing,
+            delivery: delivery.into(),
+            has_file: false,
+            transfer_id: SharedString::default(),
+            file_name: SharedString::default(),
+            file_size_str: SharedString::default(),
+            file_status: SharedString::default(),
+            file_progress: 0.0,
+            file_local_path: SharedString::default(),
+            file_error: SharedString::default(),
+        }
+    }
+}
+
+fn initials(name: &str) -> String {
+    let parts: Vec<&str> = name.split_whitespace().collect();
+    if parts.is_empty() {
+        return "TC".into();
+    }
+    if parts.len() == 1 {
+        return parts[0].chars().take(2).collect::<String>().to_uppercase();
+    }
+    let first = parts[0].chars().next().unwrap_or('T');
+    let second = parts[1].chars().next().unwrap_or('C');
+    format!("{}{}", first, second).to_uppercase()
+}
+
+fn format_short_time(ts: DateTime<Utc>) -> String {
+    let local: DateTime<Local> = ts.with_timezone(&Local);
+    local.format("%H:%M").to_string()
+}
+
+fn show_toast(ui_weak: &Weak<MainWindow>, rt: &Runtime, message: String) {
+    let weak = ui_weak.clone();
+    let msg_clone = message.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_toast_message(msg_clone.into());
+        }
+    });
+
+    let weak_clear = ui_weak.clone();
+    rt.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak_clear.upgrade() {
+                if ui.get_toast_message().as_str() == message {
+                    ui.set_toast_message("".into());
+                }
+            }
+        });
+    });
+}
+
+fn open_folder_in_os(dir: &PathBuf) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer").arg(dir).spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(dir).spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+    }
+    Ok(())
+}
