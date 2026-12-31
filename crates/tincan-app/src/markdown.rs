@@ -9,8 +9,39 @@ pub struct ParsedMdBlock {
     pub italic: bool,
 }
 
-/// Parses Markdown text into structured blocks for native Slint rendering.
+fn looks_like_ascii_art(input: &str) -> bool {
+    let lines: Vec<&str> = input.lines().collect();
+    if lines.len() < 2 {
+        return false;
+    }
+    let has_box_drawing = input.chars().any(|c| ('\u{2500}'..='\u{257F}').contains(&c));
+    if has_box_drawing {
+        return true;
+    }
+    // Multi-line text with deliberate leading/internal alignment spaces (e.g. ASCII art)
+    let indented_lines = lines
+        .iter()
+        .filter(|l| l.starts_with("  ") || l.contains("   "))
+        .count();
+    let art_punct = input
+        .chars()
+        .filter(|c| matches!(c, '_' | '|' | '/' | '\\' | '(' | ')' | '-' | '='))
+        .count();
+    indented_lines >= 2 && art_punct >= 6
+}
+
+/// Parses Markdown text into structured blocks for native Slint rendering,
+/// while preserving ASCII/Unicode box-drawing art verbatim in monospace.
 pub fn parse_markdown_blocks(input: &str) -> Vec<ParsedMdBlock> {
+    if !input.contains("```") && looks_like_ascii_art(input) {
+        return vec![ParsedMdBlock {
+            kind: "code".into(),
+            text: input.trim_matches('\n').to_string(),
+            bold: false,
+            italic: false,
+        }];
+    }
+
     let parser = Parser::new(input);
     let mut blocks: Vec<ParsedMdBlock> = Vec::new();
 
@@ -20,7 +51,6 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<ParsedMdBlock> {
     let mut in_italic = false;
     let mut block_has_bold = false;
     let mut block_has_italic = false;
-    let mut in_code_block = false;
     let mut in_quote = false;
     let mut in_item = false;
 
@@ -30,9 +60,9 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<ParsedMdBlock> {
                  bold: &mut bool,
                  italic: &mut bool| {
         let trimmed = if kind == "code" {
-            text.trim_end_matches('\n').to_string()
+            text.trim_matches('\n').to_string()
         } else {
-            text.trim().to_string()
+            text.trim_end().to_string()
         };
         if !trimmed.is_empty() {
             blocks.push(ParsedMdBlock {
@@ -60,12 +90,10 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<ParsedMdBlock> {
             }
             Event::Start(Tag::CodeBlock(_)) => {
                 flush(&mut blocks, &cur_kind, &mut cur_text, &mut block_has_bold, &mut block_has_italic);
-                in_code_block = true;
                 cur_kind = "code".into();
             }
             Event::End(TagEnd::CodeBlock) => {
                 flush(&mut blocks, "code", &mut cur_text, &mut block_has_bold, &mut block_has_italic);
-                in_code_block = false;
                 cur_kind = "paragraph".into();
             }
             Event::Start(Tag::BlockQuote(_)) => {
@@ -115,6 +143,15 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<ParsedMdBlock> {
             Event::End(TagEnd::Emphasis) => {
                 in_italic = false;
             }
+            Event::Rule => {
+                flush(&mut blocks, &cur_kind, &mut cur_text, &mut block_has_bold, &mut block_has_italic);
+                blocks.push(ParsedMdBlock {
+                    kind: "paragraph".into(),
+                    text: "──────────".into(),
+                    bold: false,
+                    italic: false,
+                });
+            }
             Event::Text(t) => {
                 if in_bold && cur_text.trim().is_empty() {
                     block_has_bold = true;
@@ -129,14 +166,7 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<ParsedMdBlock> {
                 cur_text.push_str(&c);
                 cur_text.push('`');
             }
-            Event::SoftBreak => {
-                if in_code_block {
-                    cur_text.push('\n');
-                } else {
-                    cur_text.push('\n');
-                }
-            }
-            Event::HardBreak => {
+            Event::SoftBreak | Event::HardBreak => {
                 cur_text.push('\n');
             }
             _ => {}
@@ -148,7 +178,7 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<ParsedMdBlock> {
     if blocks.is_empty() && !input.trim().is_empty() {
         blocks.push(ParsedMdBlock {
             kind: "paragraph".into(),
-            text: input.trim().to_string(),
+            text: input.trim_end().to_string(),
             bold: false,
             italic: false,
         });

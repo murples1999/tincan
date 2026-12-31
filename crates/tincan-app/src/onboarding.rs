@@ -128,6 +128,7 @@ pub fn wire(
                     tailscale_ip: self_ip.clone(),
                     online: true,
                     os: String::new(),
+                    owner_name: String::new(),
                 });
             }
         }

@@ -38,6 +38,11 @@ export component MainWindow inherits Window {
     in-out property <string> tailscale-ip: "";
     in-out property <string> tailscale-install-cmd: "";
     in-out property <string> tailscale-details: "";
+    in-out property <bool> network-shields-up: false;
+    in-out property <bool> network-firewall-check: false;
+    in-out property <string> app-version: "0.2.0";
+    in-out property <string> update-status: "Auto-updates enabled";
+    in-out property <bool> update-checking: false;
 
     // Conversations & Active chat
     in-out property <[ConversationItem]> conversations: [];
@@ -105,6 +110,10 @@ export component MainWindow inherits Window {
     callback copy-text(string);
     callback copy-invite-message();
     callback open-tailscale-admin();
+    callback open-tailscale-acls();
+    callback fix-shields-up();
+    callback fix-firewall();
+    callback check-for-updates();
     callback connect-tailnet-device(string);
     callback request-direct-invite();
     callback request-group-invite();
@@ -487,9 +496,10 @@ export component MainWindow inherits Window {
                             icon: Icons.plus;
                             clicked => { if (root.connected) { root.new-chat(0); } else { root.setup(); } }
                         }
-                        Button {
-                            label: "Join with link or code";
-                            clicked => { root.new-chat(2); }
+                        if root.connected: Button {
+                            label: "New group";
+                            icon: Icons.users;
+                            clicked => { root.group(); }
                         }
                     }
                 }
@@ -703,8 +713,8 @@ export component MainWindow inherits Window {
                 private property <bool> network: root.active-modal == "tailscale";
                 private property <bool> join: invite && root.invite-tab == 2;
                 private property <bool> share: invite && root.invite-tab == 1;
-                private property <bool> tabbed: settings || (invite && !root.group-code);
-                private property <bool> devices: invite && root.invite-tab == 0;
+                private property <bool> tabbed: settings;
+                private property <bool> devices: invite;
                 private property <length> inset: 25px * Theme.scale;
                 function create() {
                     if (!root.flow-busy && (root.group-add ? root.selected-count > 0 : Theme.has-content(root.new-group-name))) {
@@ -900,17 +910,94 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.connected: HorizontalLayout {
-                                spacing: 10px;
-                                Button {
-                                    icon: Icons.copy;
-                                    label: "Copy IP";
-                                    clicked => { root.copy-text(root.tailscale-ip); }
+                            if root.connected: VerticalLayout {
+                                spacing: 12px;
+
+                                // Automated Onboarding Health Checks (Shields Up + Firewall + Access Controls)
+                                if root.network-shields-up: Rectangle {
+                                    border-radius: 10px;
+                                    background: #f2d5821f;
+                                    border-width: 1px;
+                                    border-color: Theme.warning;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Label { text: "Incoming connections are blocked (Shields Up)"; color: Theme.warning; }
+                                        Note { text: "Tailscale Shields Up stops friends from sending messages to you. Turn it off with one click."; font-size: Theme.small; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            Button {
+                                                primary: true;
+                                                label: "Fix Shields Up automatically";
+                                                compact: true;
+                                                clicked => { root.fix-shields-up(); }
+                                            }
+                                        }
+                                    }
                                 }
-                                Button {
-                                    icon: Icons.external;
-                                    label: "Manage users";
-                                    clicked => { root.open-tailscale-admin(); }
+
+                                if root.network-firewall-check: Rectangle {
+                                    border-radius: 10px;
+                                    background: Theme.field;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Label { text: "Firewall check (port " + root.listen-port + ")"; }
+                                        Note { text: "Allow TinCan exclusively on your encrypted Tailscale interface (never LAN or public internet)."; font-size: Theme.small; }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            Button {
+                                                label: "Allow TinCan on Tailscale firewall";
+                                                compact: true;
+                                                clicked => { root.fix-firewall(); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    border-radius: 10px;
+                                    background: Theme.field;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        Label { text: "Friends not appearing or timing out?"; }
+                                        Note { text: "If your tailnet uses custom Access Controls, add a grant allowing tcp:" + root.listen-port + " between members."; font-size: Theme.small; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Button {
+                                                icon: Icons.copy;
+                                                label: "Copy access rule";
+                                                compact: true;
+                                                clicked => { root.copy-text("{\"src\": [\"*\"], \"dst\": [\"*\"], \"ip\": [\"tcp:48721\"]},"); }
+                                            }
+                                            Button {
+                                                icon: Icons.external;
+                                                label: "Open Access Controls";
+                                                compact: true;
+                                                clicked => { root.open-tailscale-acls(); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Button {
+                                        icon: Icons.copy;
+                                        label: "Copy IP";
+                                        clicked => { root.copy-text(root.tailscale-ip); }
+                                    }
+                                    Button {
+                                        icon: Icons.external;
+                                        label: "Add people to Tailscale";
+                                        clicked => { root.open-tailscale-admin(); }
+                                    }
                                 }
                             }
                         }
@@ -926,16 +1013,16 @@ export component MainWindow inherits Window {
 
                         if dialog.devices && root.connected: VerticalLayout {
                             spacing: 12px;
-                            Note { text: "Choose a device running TinCan. You don’t need an invite for devices listed here."; }
+                            Note { text: "Everyone on your Tailscale network appears here automatically. Choose a device to start chatting."; }
                             if root.tailnet-devices.length == 0: VerticalLayout {
                                 spacing: 8px;
                                 padding: 18px;
                                 Label { text: "No other devices found"; horizontal-alignment: center; }
-                                Note { text: "Invite a friend or open a TinCan link."; horizontal-alignment: center; }
+                                Note { text: "Add a friend to your Tailscale network below, or check Tailscale Access Controls."; horizontal-alignment: center; }
                             }
                             for device in root.tailnet-devices: HorizontalLayout {
                                 spacing: 12px;
-                                height: 54px * Theme.scale;
+                                height: 56px * Theme.scale;
                                 VerticalLayout {
                                     alignment: center;
                                     Glyph { icon: Icons.device; ink: device.online ? Theme.accent : Theme.muted; }
@@ -944,9 +1031,11 @@ export component MainWindow inherits Window {
                                     horizontal-stretch: 1;
                                     alignment: center;
                                     spacing: 4px;
-                                    Label { text: device.host-name; }
                                     Label {
-                                        text: device.tailscale-ip + "  ·  " + device.os + (device.online ? "" : "  ·  Offline");
+                                        text: device.owner-name != "" ? (device.owner-name + "  ·  " + device.host-name) : device.host-name;
+                                    }
+                                    Label {
+                                        text: device.tailscale-ip + "  ·  " + device.os + (device.online ? "  ·  Online" : "  ·  Offline");
                                         font-weight: 400;
                                         color: Theme.muted;
                                         font-size: Theme.small;
@@ -1097,8 +1186,29 @@ export component MainWindow inherits Window {
                         }
                         if dialog.settings && root.settings-tab == 2: VerticalLayout {
                             spacing: 12px;
+                            Label { text: "Updates  ·  v" + root.app-version; }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Note { text: root.update-status; horizontal-stretch: 1; }
+                                Button {
+                                    label: root.update-checking ? "Checking…" : "Check for updates";
+                                    enabled: !root.update-checking;
+                                    compact: true;
+                                    clicked => { root.check-for-updates(); }
+                                }
+                            }
+                            Rule {}
                             Label { text: "Tailscale"; }
                             Note { text: root.tailscale-summary; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Button {
+                                    label: "Tailscale & Firewall setup";
+                                    compact: true;
+                                    clicked => { root.setup(); }
+                                }
+                            }
                             Label { text: "End-to-end encryption"; }
                             Note { text: "Tailscale WireGuard + X25519 / ChaCha20-Poly1305"; }
                             Rule {}
@@ -1127,17 +1237,6 @@ export component MainWindow inherits Window {
                         padding-left: dialog.inset;
                         padding-right: dialog.inset;
                         spacing: 10px;
-                        if dialog.welcome || dialog.network: Button {
-                            label: dialog.network ? "Join with link" : "I have an invite";
-                            quiet: true;
-                            clicked => { root.new-chat(2); }
-                        }
-                        if dialog.group && root.group-add: Button {
-                            label: "Share link";
-                            icon: Icons.invite;
-                            enabled: !root.flow-busy;
-                            clicked => { root.share-group(); scroll.content-y = 0px; }
-                        }
                         if dialog.waiting || dialog.devices || (dialog.network && !root.connected && Theme.zoom <= 1.2): Button {
                             label: "Refresh";
                             icon: Icons.refresh;
@@ -1177,14 +1276,10 @@ export component MainWindow inherits Window {
                             }
                         }
                         if dialog.devices && root.connected: Button {
-                            label: "Invite someone";
-                            icon: Icons.invite;
+                            label: "Add friend to Tailscale";
+                            icon: Icons.external;
                             primary: true;
-                            clicked => {
-                                root.invite-tab = 1;
-                                scroll.content-y = 0px;
-                                root.request-direct-invite();
-                            }
+                            clicked => { root.open-tailscale-admin(); }
                         }
                         if dialog.share && root.connected && !root.include-network: Button {
                             label: "Copy code";

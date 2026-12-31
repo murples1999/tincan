@@ -6,6 +6,7 @@ mod links;
 mod markdown;
 mod onboarding;
 mod tray;
+mod updater;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -19,8 +20,8 @@ use tincan_core::models::{
     AppSettings, ChatMessage, ConversationKind, DeliveryStatus, TransferStatus, format_bytes,
 };
 use tincan_core::tailscale::{
-    TailscaleState, launch_automated_install, open_in_browser, recommended_install_command,
-    start_tailscale_login,
+    TailscaleState, detect_network_health, fix_firewall, fix_shields_up, launch_automated_install,
+    open_in_browser, recommended_install_command, start_tailscale_login,
 };
 use tincan_core::{EngineEvent, TinCanEngine};
 use tokio::runtime::Runtime;
@@ -507,11 +508,184 @@ fn main() -> anyhow::Result<()> {
         let ui_weak = ui_weak.clone();
         let rt = rt.clone();
         ui.on_open_tailscale_admin(move || {
-            // The Slint callback runs outside Tokio, but the browser launcher spawns a Tokio child.
             let _guard = rt.enter();
             match open_in_browser("https://login.tailscale.com/admin/users") {
                 Ok(_) => show_toast(&ui_weak, &rt, "Opened Tailscale Users page".into()),
                 Err(err) => show_toast(&ui_weak, &rt, format!("Browser error: {}", err)),
+            }
+        });
+    }
+
+    // Open Tailscale Access Controls (grants) page in browser
+    {
+        let ui_weak = ui_weak.clone();
+        let rt = rt.clone();
+        ui.on_open_tailscale_acls(move || {
+            let _guard = rt.enter();
+            match open_in_browser("https://login.tailscale.com/admin/acls/file") {
+                Ok(_) => show_toast(&ui_weak, &rt, "Opened Tailscale Access Controls".into()),
+                Err(err) => show_toast(&ui_weak, &rt, format!("Browser error: {}", err)),
+            }
+        });
+    }
+
+    // One-click fix for Tailscale Shields Up (blocks incoming messages)
+    {
+        let ui_weak = ui_weak.clone();
+        let rt = rt.clone();
+        ui.on_fix_shields_up(move || {
+            let weak = ui_weak.clone();
+            let rt_bg = rt.clone();
+            rt.spawn(async move {
+                match fix_shields_up().await {
+                    Ok(msg) => {
+                        let health = detect_network_health().await;
+                        let weak2 = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak2.upgrade() {
+                                ui.set_network_shields_up(health.shields_up);
+                                ui.set_network_firewall_check(health.firewall_needs_check);
+                            }
+                        });
+                        show_toast(&weak, &rt_bg, msg);
+                    }
+                    Err(err) => show_toast(&weak, &rt_bg, format!("{}", err)),
+                }
+            });
+        });
+    }
+
+    // One-click firewall allow on tailscale0 (Linux ufw / Windows Firewall / macOS)
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let rt = rt.clone();
+        ui.on_fix_firewall(move || {
+            let weak = ui_weak.clone();
+            let engine = engine.clone();
+            let rt_bg = rt.clone();
+            rt.spawn(async move {
+                let port = engine.profile().await.listen_port;
+                match fix_firewall(port).await {
+                    Ok(msg) => show_toast(&weak, &rt_bg, msg),
+                    Err(err) => show_toast(&weak, &rt_bg, format!("{}", err)),
+                }
+            });
+        });
+    }
+
+    // Manual "Check for updates" button (also triggers automatic install when found)
+    {
+        let ui_weak = ui_weak.clone();
+        let rt = rt.clone();
+        ui.set_app_version(updater::CURRENT_VERSION.into());
+        ui.on_check_for_updates(move || {
+            let weak = ui_weak.clone();
+            let rt_bg = rt.clone();
+            if let Some(ui) = weak.upgrade() {
+                ui.set_update_checking(true);
+                ui.set_update_status("Checking GitHub Releases…".into());
+            }
+            rt.spawn(async move {
+                match updater::check_for_update().await {
+                    Ok(updater::UpdateCheck::UpToDate) => {
+                        let weak2 = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak2.upgrade() {
+                                ui.set_update_checking(false);
+                                ui.set_update_status(
+                                    format!("Up to date (v{})", updater::CURRENT_VERSION).into(),
+                                );
+                            }
+                        });
+                        show_toast(
+                            &weak,
+                            &rt_bg,
+                            format!("TinCan v{} is up to date", updater::CURRENT_VERSION),
+                        );
+                    }
+                    Ok(updater::UpdateCheck::Available(info)) => {
+                        let ver = info.version.clone();
+                        let weak2 = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak2.upgrade() {
+                                ui.set_update_status(
+                                    format!("Downloading {}… restarting automatically", ver).into(),
+                                );
+                            }
+                        });
+                        show_toast(&weak, &rt_bg, format!("Updating TinCan to {}…", info.version));
+                        if let Err(err) = updater::download_and_install(&info).await {
+                            let msg = format!("Update failed: {}", err);
+                            let weak3 = weak.clone();
+                            let msg2 = msg.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = weak3.upgrade() {
+                                    ui.set_update_checking(false);
+                                    ui.set_update_status(msg2.into());
+                                }
+                            });
+                            show_toast(&weak, &rt_bg, msg);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Update check failed: {}", err);
+                        let weak2 = weak.clone();
+                        let msg2 = msg.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak2.upgrade() {
+                                ui.set_update_checking(false);
+                                ui.set_update_status(msg2.into());
+                            }
+                        });
+                        show_toast(&weak, &rt_bg, msg);
+                    }
+                }
+            });
+        });
+    }
+
+    // Background network health check + automatic GitHub release updater (polls on startup & every 30 min)
+    {
+        let weak = ui_weak.clone();
+        let rt_bg = rt.clone();
+        rt.spawn(async move {
+            // Check ShieldsUp / firewall status right away
+            let health = detect_network_health().await;
+            let weak_h = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak_h.upgrade() {
+                    ui.set_network_shields_up(health.shields_up);
+                    ui.set_network_firewall_check(health.firewall_needs_check);
+                }
+            });
+            if health.shields_up {
+                show_toast(
+                    &weak,
+                    &rt_bg,
+                    "Tailscale Shields Up is blocking incoming messages — open Tailscale status to fix".into(),
+                );
+            }
+
+            // Wait briefly after launch, then poll GitHub Releases every 30 minutes
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            loop {
+                if let Ok(updater::UpdateCheck::Available(info)) = updater::check_for_update().await {
+                    let ver = info.version.clone();
+                    let weak_u = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak_u.upgrade() {
+                            ui.set_update_status(
+                                format!("Installing {}… restarting automatically", ver).into(),
+                            );
+                        }
+                    });
+                    show_toast(&weak, &rt_bg, format!("Updating TinCan to {}…", info.version));
+                    if let Err(err) = updater::download_and_install(&info).await {
+                        tracing::warn!("Auto-update to {} failed: {}", info.version, err);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
             }
         });
     }
@@ -877,20 +1051,24 @@ fn apply_tailscale_to_ui(ui: &MainWindow, ts: &TailscaleState, engine: &TinCanEn
             let known = engine.list_peers().unwrap_or_default();
             let devices: Vec<TailnetDeviceItem> = peers
                 .iter()
-                .map(|p| TailnetDeviceItem {
-                    host_name: known
+                .map(|p| {
+                    let contact_name = known
                         .iter()
                         .find(|contact| {
                             contact.tailscale_ip == p.tailscale_ip
                                 && contact.peer_id != ui.get_peer_id().as_str()
                         })
-                        .filter(|contact| contact.display_name != p.host_name)
-                        .map(|contact| format!("{}  ·  {}", contact.display_name, p.host_name))
-                        .unwrap_or_else(|| p.host_name.clone())
-                        .into(),
-                    tailscale_ip: p.tailscale_ip.clone().into(),
-                    os: p.os.clone().into(),
-                    online: p.online,
+                        .map(|c| c.display_name.clone());
+                    let owner = contact_name
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| p.owner_name.clone());
+                    TailnetDeviceItem {
+                        host_name: p.host_name.clone().into(),
+                        owner_name: owner.into(),
+                        tailscale_ip: p.tailscale_ip.clone().into(),
+                        os: p.os.clone().into(),
+                        online: p.online,
+                    }
                 })
                 .collect();
             ui.set_tailnet_devices(ModelRc::from(Rc::new(VecModel::from(devices))));

@@ -176,6 +176,7 @@ mod tests {
                 tailscale_ip: "100.64.0.2".into(),
                 online: false,
                 os: "linux".into(),
+                owner_name: String::new(),
             }],
         }
     }

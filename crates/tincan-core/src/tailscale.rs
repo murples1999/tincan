@@ -14,6 +14,14 @@ pub struct TailscalePeerInfo {
     pub tailscale_ip: String,
     pub online: bool,
     pub os: String,
+    #[serde(default)]
+    pub owner_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkHealth {
+    pub shields_up: bool,
+    pub firewall_needs_check: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,8 +143,18 @@ struct RawStatus {
     self_node: Option<RawNode>,
     #[serde(rename = "Peer")]
     peer: Option<HashMap<String, RawNode>>,
+    #[serde(rename = "User")]
+    user: Option<HashMap<String, RawUser>>,
     #[serde(rename = "CurrentTailnet")]
     current_tailnet: Option<RawTailnet>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUser {
+    #[serde(rename = "LoginName")]
+    login_name: Option<String>,
+    #[serde(rename = "DisplayName")]
+    display_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +175,8 @@ struct RawNode {
     online: Option<bool>,
     #[serde(rename = "OS")]
     os: Option<String>,
+    #[serde(rename = "UserID")]
+    user_id: Option<u64>,
 }
 
 /// Build a command that runs the Tailscale CLI.
@@ -239,6 +259,7 @@ async fn query_tailscale(bin: &Path) -> TailscaleState {
                     .unwrap_or_else(|| "this-device".into());
                 let tailnet_name = raw.current_tailnet.and_then(|t| t.name);
 
+                let users = raw.user.unwrap_or_default();
                 let mut peers = Vec::new();
                 if let Some(peer_map) = raw.peer {
                     for node in peer_map.into_values() {
@@ -255,6 +276,25 @@ async fn query_tailscale(bin: &Path) -> TailscaleState {
                         if ip.is_empty() {
                             continue;
                         }
+                        let owner_name = node
+                            .user_id
+                            .and_then(|uid| users.get(&uid.to_string()))
+                            .map(|u| {
+                                let disp = u.display_name.as_deref().unwrap_or("").trim();
+                                if !disp.is_empty() {
+                                    disp.to_string()
+                                } else {
+                                    u.login_name
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .split('@')
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_string()
+                                }
+                            })
+                            .unwrap_or_default();
+
                         peers.push(TailscalePeerInfo {
                             host_name: node.host_name.unwrap_or_else(|| ip.clone()),
                             dns_name: node
@@ -265,6 +305,7 @@ async fn query_tailscale(bin: &Path) -> TailscaleState {
                             tailscale_ip: ip,
                             online: node.online.unwrap_or(false),
                             os: node.os.unwrap_or_default(),
+                            owner_name,
                         });
                     }
                 }
@@ -437,6 +478,155 @@ fn extract_https_url(text: &str) -> Option<String> {
     text.split_whitespace()
         .find(|w| w.starts_with("https://"))
         .map(|w| w.trim_matches(|c: char| c == '"' || c == '\'' || c == ')' || c == '.').to_string())
+}
+
+/// Checks for the two most common Tailscale / OS firewall blockers:
+/// 1. Tailscale `ShieldsUp` ("Block incoming connections")
+/// 2. Active Linux `ufw` firewall that may need port 48721 allowed on `tailscale0`
+pub async fn detect_network_health() -> NetworkHealth {
+    let mut health = NetworkHealth::default();
+
+    if let Some(bin) = find_tailscale_binary() {
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(3),
+            tailscale_command(&bin)
+                .args(["debug", "prefs"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output(),
+        )
+        .await
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.contains("\"ShieldsUp\": true") || text.contains("\"ShieldsUp\":true") {
+                health.shields_up = true;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(Ok(out)) = timeout(
+            Duration::from_secs(2),
+            Command::new("systemctl")
+                .args(["is-active", "ufw"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output(),
+        )
+        .await
+        {
+            if String::from_utf8_lossy(&out.stdout).trim() == "active" {
+                health.firewall_needs_check = true;
+            }
+        }
+    }
+
+    health
+}
+
+/// Automatically disables Tailscale ShieldsUp (`--shields-up=false`) so peers on your tailnet
+/// can initiate connections to TinCan.
+pub async fn fix_shields_up() -> Result<String> {
+    let bin = find_tailscale_binary().ok_or_else(|| anyhow!("Tailscale not found"))?;
+
+    let direct = tailscale_command(&bin)
+        .args(["set", "--shields-up=false"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+
+    if let Ok(out) = direct {
+        if out.status.success() {
+            return Ok("Disabled Tailscale Shields Up — incoming connections allowed!".into());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("pkexec")
+            .arg(&bin)
+            .args(["set", "--shields-up=false"])
+            .output()
+            .await
+            .context("Failed to run pkexec tailscale set")?;
+        if out.status.success() {
+            return Ok("Disabled Tailscale Shields Up — incoming connections allowed!".into());
+        }
+        return Err(anyhow!(
+            "Could not disable Shields Up. Run: sudo tailscale set --shields-up=false"
+        ));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    Err(anyhow!(
+        "Turn off 'Allow Incoming Connections' block (Shields Up) in the Tailscale menu."
+    ))
+}
+
+/// Safely allows TinCan's TCP port ONLY over Tailscale (never exposing LAN or public internet).
+pub async fn fix_firewall(port: u16) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let port_str = port.to_string();
+        let out = Command::new("pkexec")
+            .args([
+                "ufw",
+                "allow",
+                "in",
+                "on",
+                "tailscale0",
+                "to",
+                "any",
+                "port",
+                &port_str,
+                "proto",
+                "tcp",
+            ])
+            .output()
+            .await
+            .context("Failed to run pkexec ufw")?;
+        if out.status.success() {
+            return Ok(format!(
+                "Allowed TinCan (port {}) on tailscale0 firewall!",
+                port
+            ));
+        }
+        return Err(anyhow!(
+            "Could not update ufw. Run: sudo ufw allow in on tailscale0 to any port {} proto tcp",
+            port
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = format!(
+            "Start-Process netsh -Verb RunAs -Wait -ArgumentList 'advfirewall firewall add rule name=\"TinCan Tailscale\" dir=in action=allow protocol=TCP localport={}'",
+            port
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .status()
+            .await
+            .context("Failed to launch Windows Firewall elevation")?;
+        if status.success() {
+            return Ok(format!("Added Windows Firewall rule for TinCan port {}.", port));
+        }
+        return Err(anyhow!("Windows Firewall rule was canceled or failed."));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = open_in_browser("x-apple.systempreferences:com.apple.Network-Settings.extension");
+        Ok(format!(
+            "Opened macOS Network Settings — allow TinCan (port {}) under Firewall if enabled.",
+            port
+        ))
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
