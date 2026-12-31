@@ -440,18 +440,46 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // On X11 the clipboard owner must stay alive after the callback returns.
+    // Copy to clipboard: on Wayland use wl-copy (native Wayland selection that persists),
+    // falling back to arboard (kept alive for X11 ownership).
     {
         let clipboard = std::cell::RefCell::new(None);
         let weak = ui_weak.clone();
         let rt = rt.clone();
         ui.on_copy_text(move |text| {
+            let value = text.to_string();
+            let mut copied = false;
+
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                use std::io::Write;
+                use std::process::{Command, Stdio};
+                if let Ok(mut child) = Command::new("wl-copy")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(value.as_bytes());
+                    }
+                    if let Ok(status) = child.wait() {
+                        copied = status.success();
+                    }
+                }
+            }
+
+            if copied {
+                show_toast(&weak, &rt, "Copied to clipboard".into());
+                return;
+            }
+
             let mut slot = clipboard.borrow_mut();
             let result = (|| {
                 if slot.is_none() {
                     *slot = Some(arboard::Clipboard::new()?);
                 }
-                slot.as_mut().unwrap().set_text(text.to_string())
+                slot.as_mut().unwrap().set_text(value)
             })();
             match result {
                 Ok(_) => show_toast(&weak, &rt, "Copied to clipboard".into()),
