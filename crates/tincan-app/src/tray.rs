@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
@@ -127,6 +125,7 @@ mod platform {
     use super::*;
     use ksni::blocking::TrayMethods;
     use ksni::{Icon, MenuItem, ToolTip, Tray};
+    use std::sync::Arc;
     use tracing::warn;
 
     struct LinuxTinCanTray {
@@ -216,6 +215,10 @@ mod platform {
             }
         }
 
+        pub fn is_available(&self) -> bool {
+            true
+        }
+
         pub fn set_unread(&self, count: u32, show_badge: bool) {
             self.handle.update(move |t| {
                 t.unread = count;
@@ -225,8 +228,95 @@ mod platform {
     }
 }
 
-// ==================== WINDOWS & MACOS IMPLEMENTATION (tray-icon) ====================
-#[cfg(not(target_os = "linux"))]
+// ==================== MACOS IMPLEMENTATION (tray-icon on the main thread) ====================
+// AppKit only allows menus and status items on the main thread, and tray-icon requires the event
+// loop to be running already, so all work is queued onto Slint's event loop.
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tracing::warn;
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+    thread_local! {
+        static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    }
+
+    pub struct TrayHandle {
+        available: Arc<AtomicBool>,
+    }
+
+    impl TrayHandle {
+        /// Must be called after the Slint backend is initialized (i.e. once a window exists).
+        pub fn spawn<F>(on_action: F) -> Option<Self>
+        where
+            F: Fn(TrayAction) + Send + Sync + 'static,
+        {
+            let available = Arc::new(AtomicBool::new(false));
+            let ready = available.clone();
+            slint::invoke_from_event_loop(move || match build_tray(on_action) {
+                Ok(tray) => {
+                    TRAY.with_borrow_mut(|slot| *slot = Some(tray));
+                    ready.store(true, Ordering::Relaxed);
+                }
+                Err(err) => warn!("Menu bar icon unavailable: {}", err),
+            })
+            .ok()?;
+            Some(Self { available })
+        }
+
+        /// False until the event loop has created the icon, or if creating it failed.
+        pub fn is_available(&self) -> bool {
+            self.available.load(Ordering::Relaxed)
+        }
+
+        pub fn set_unread(&self, count: u32, show_badge: bool) {
+            let _ = slint::invoke_from_event_loop(move || {
+                TRAY.with_borrow(|slot| {
+                    let Some(tray) = slot else { return };
+                    let (rgba, w, h) = render_tincan_rgba(count, show_badge);
+                    if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
+                        let _ = tray.set_icon(Some(icon));
+                    }
+                    let _ = tray.set_tooltip(Some(&format_tooltip(count)));
+                });
+            });
+        }
+    }
+
+    fn build_tray<F>(on_action: F) -> anyhow::Result<TrayIcon>
+    where
+        F: Fn(TrayAction) + Send + Sync + 'static,
+    {
+        let open_item = MenuItem::new("Open TinCan", true, None);
+        let quit_item = MenuItem::new("Quit TinCan", true, None);
+        let menu = Menu::with_items(&[&open_item, &PredefinedMenuItem::separator(), &quit_item])?;
+
+        let open_id = open_item.id().clone();
+        let quit_id = quit_item.id().clone();
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            if ev.id == open_id {
+                on_action(TrayAction::ShowWindow);
+            } else if ev.id == quit_id {
+                on_action(TrayAction::Quit);
+            }
+        }));
+
+        // Clicking the icon opens the menu, as is usual for macOS menu bar items.
+        let (rgba, w, h) = render_tincan_rgba(0, false);
+        Ok(TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip(format_tooltip(0))
+            .with_icon(Icon::from_rgba(rgba, w, h)?)
+            .build()?)
+    }
+}
+
+// ==================== WINDOWS IMPLEMENTATION (tray-icon) ====================
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::*;
     use std::sync::mpsc;
@@ -324,6 +414,10 @@ mod platform {
                 Ok(true) => Some(Self { cmd_tx }),
                 _ => None,
             }
+        }
+
+        pub fn is_available(&self) -> bool {
+            true
         }
 
         pub fn set_unread(&self, count: u32, show_badge: bool) {

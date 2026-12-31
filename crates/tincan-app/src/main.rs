@@ -123,9 +123,10 @@ fn main() -> anyhow::Result<()> {
     // Close-to-tray behavior (enabled by default, configurable in Settings)
     {
         let close_state = app_state.clone();
-        let has_tray = tray.is_some();
+        let tray = tray.clone();
         ui.window().on_close_requested(move || {
             let close_to_tray = close_state.settings.lock().unwrap().close_to_tray;
+            let has_tray = tray.as_ref().as_ref().is_some_and(TrayHandle::is_available);
             if close_to_tray && has_tray {
                 close_state.window_visible.store(false, Ordering::Relaxed);
                 CloseRequestResponse::HideWindow
