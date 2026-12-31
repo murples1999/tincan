@@ -770,6 +770,10 @@ fn main() -> anyhow::Result<()> {
                     }
                     if let Some(input) = receiver.receive() {
                         let _ = ui.show();
+                        #[cfg(target_os = "macos")]
+                        if ui.window().is_minimized() {
+                            ui.window().set_minimized(false);
+                        }
                         app_state.window_visible.store(true, Ordering::Relaxed);
                         if !input.is_empty()
                             && input.as_str() != ui.get_join_invite_input().as_str()

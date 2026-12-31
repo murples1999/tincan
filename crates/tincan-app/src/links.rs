@@ -1,5 +1,5 @@
 //! Route Linux desktop launches to the already-running profile, including the tray.
-//! On macOS, receive the links that the system delivers as Apple events.
+//! On macOS, receive the links and Dock clicks that the system delivers as Apple events.
 //! Keep one-use invitation links in memory only.
 #[cfg(target_os = "linux")]
 mod linux {
@@ -65,8 +65,9 @@ mod linux {
 pub use linux::Receiver;
 
 /// macOS never passes a clicked link as an argument. It sends the app a "get URL" Apple event,
-/// both at launch and while running. Winit owns the application delegate, so register for the
-/// event directly instead of implementing `application:openURLs:`.
+/// both at launch and while running. Opening the app again, e.g. from the Dock, sends "reopen".
+/// Winit owns the application delegate, so register for the events directly instead of
+/// implementing `application:openURLs:` and `applicationShouldHandleReopen:hasVisibleWindows:`.
 #[cfg(target_os = "macos")]
 mod macos {
     use super::super::invitations::MAX_LINK;
@@ -74,9 +75,14 @@ mod macos {
     use objc2_foundation::{
         MainThreadMarker, NSAppleEventDescriptor, NSAppleEventManager, NSObject,
     };
-    use std::{cell::RefCell, collections::VecDeque};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+    };
 
     const GET_URL: u32 = u32::from_be_bytes(*b"GURL"); // kInternetEventClass and kAEGetURL
+    const CORE_EVENT: u32 = u32::from_be_bytes(*b"aevt"); // kCoreEventClass
+    const REOPEN: u32 = u32::from_be_bytes(*b"rapp"); // kAEReopenApplication
     const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----"); // keyDirectObject
 
     define_class!(
@@ -91,6 +97,13 @@ mod macos {
             // SAFETY: This is the signature NSAppleEventManager requires of a handler.
             #[unsafe(method(handleEvent:withReplyEvent:))]
             fn handle_event(&self, event: &NSAppleEventDescriptor, _reply: &NSAppleEventDescriptor) {
+                // SAFETY: Takes no arguments and returns an AEEventID (u32).
+                let id: u32 = unsafe { msg_send![event, eventID] };
+                if id == REOPEN {
+                    // As on Linux, an empty message means "show the window".
+                    self.ivars().borrow_mut().push_back(String::new());
+                    return;
+                }
                 // SAFETY: Takes an AEKeyword (u32) and returns a nullable descriptor.
                 let url: Option<Retained<NSAppleEventDescriptor>> =
                     unsafe { msg_send![event, paramDescriptorForKeyword: DIRECT_OBJECT] };
@@ -104,7 +117,10 @@ mod macos {
         }
     );
 
-    pub struct Receiver(Retained<Handler>);
+    pub struct Receiver {
+        handler: Retained<Handler>,
+        reopen_registered: Cell<bool>,
+    }
 
     impl Receiver {
         /// Call on the main thread before the event loop starts, or the launch link is lost.
@@ -112,37 +128,52 @@ mod macos {
             let mtm = MainThreadMarker::new().expect("links are received on the main thread");
             let handler = Handler::alloc(mtm).set_ivars(RefCell::default());
             // SAFETY: Plain NSObject initializer.
-            let handler: Retained<Handler> = unsafe { msg_send![super(handler), init] };
+            let handler = unsafe { msg_send![super(handler), init] };
+            let receiver = Self {
+                handler,
+                reopen_registered: Cell::new(false),
+            };
+            receiver.register(GET_URL, GET_URL);
+            receiver
+        }
+
+        /// Call from the running event loop.
+        pub fn receive(&self) -> Option<String> {
+            // AppKit installs its own reopen handler while launching, replacing any earlier one.
+            if !self.reopen_registered.replace(true) {
+                self.register(CORE_EVENT, REOPEN);
+            }
+            self.handler.ivars().borrow_mut().pop_front()
+        }
+
+        fn register(&self, class: u32, id: u32) {
             let manager = NSAppleEventManager::sharedAppleEventManager();
             // SAFETY: The selector exists on Handler with the required signature. The manager does
             // not retain the handler, so Drop unregisters it.
             unsafe {
                 let _: () = msg_send![
                     &manager,
-                    setEventHandler: &*handler,
+                    setEventHandler: &*self.handler,
                     andSelector: sel!(handleEvent:withReplyEvent:),
-                    forEventClass: GET_URL,
-                    andEventID: GET_URL,
+                    forEventClass: class,
+                    andEventID: id,
                 ];
             }
-            Self(handler)
-        }
-
-        pub fn receive(&self) -> Option<String> {
-            self.0.ivars().borrow_mut().pop_front()
         }
     }
 
     impl Drop for Receiver {
         fn drop(&mut self) {
             let manager = NSAppleEventManager::sharedAppleEventManager();
-            // SAFETY: Both arguments are four-character codes (u32).
-            unsafe {
-                let _: () = msg_send![
-                    &manager,
-                    removeEventHandlerForEventClass: GET_URL,
-                    andEventID: GET_URL,
-                ];
+            for (class, id) in [(GET_URL, GET_URL), (CORE_EVENT, REOPEN)] {
+                // SAFETY: Both arguments are four-character codes (u32).
+                unsafe {
+                    let _: () = msg_send![
+                        &manager,
+                        removeEventHandlerForEventClass: class,
+                        andEventID: id,
+                    ];
+                }
             }
         }
     }
