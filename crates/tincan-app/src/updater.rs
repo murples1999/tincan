@@ -120,13 +120,52 @@ fn http_client() -> Result<reqwest::Client> {
         .context("build HTTP client")
 }
 
+fn select_update(
+    releases: Vec<GithubRelease>,
+    current_version: &str,
+    asset_name: &str,
+) -> UpdateCheck {
+    let current = parse_semver(current_version).unwrap_or((0, 0, 0));
+    let mut best: Option<((u32, u32, u32), AvailableUpdate)> = None;
+
+    for release in releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+        let Some(ver) = parse_semver(&release.tag_name) else {
+            continue;
+        };
+        if ver <= current {
+            continue;
+        }
+        let Some(asset) = release.assets.into_iter().find(|a| a.name == asset_name) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver) {
+            best = Some((
+                ver,
+                AvailableUpdate {
+                    version: release.tag_name,
+                    asset_name: asset.name,
+                    download_url: asset.browser_download_url,
+                },
+            ));
+        }
+    }
+
+    match best {
+        Some((_, update)) => UpdateCheck::Available(update),
+        None => UpdateCheck::UpToDate,
+    }
+}
+
 pub async fn check_for_update() -> Result<UpdateCheck> {
     let Some(asset_name) = expected_asset_name() else {
         return Ok(UpdateCheck::UpToDate);
     };
 
     let url = format!(
-        "https://api.github.com/repos/{}/{}/releases/latest",
+        "https://api.github.com/repos/{}/{}/releases?per_page=10",
         REPO_OWNER, REPO_NAME
     );
     let client = http_client()?;
@@ -141,30 +180,8 @@ pub async fn check_for_update() -> Result<UpdateCheck> {
         return Err(anyhow!("GitHub returned HTTP {}", resp.status()));
     }
 
-    let release: GithubRelease = resp.json().await.context("Parse GitHub release JSON")?;
-    if release.draft || release.prerelease {
-        return Ok(UpdateCheck::UpToDate);
-    }
-
-    let current = parse_semver(CURRENT_VERSION).unwrap_or((0, 0, 0));
-    let latest = parse_semver(&release.tag_name)
-        .ok_or_else(|| anyhow!("Unrecognized release version {}", release.tag_name))?;
-
-    if latest <= current {
-        return Ok(UpdateCheck::UpToDate);
-    }
-
-    let asset = release
-        .assets
-        .into_iter()
-        .find(|a| a.name == asset_name)
-        .ok_or_else(|| anyhow!("Release {} does not have {} yet", release.tag_name, asset_name))?;
-
-    Ok(UpdateCheck::Available(AvailableUpdate {
-        version: release.tag_name,
-        asset_name: asset.name,
-        download_url: asset.browser_download_url,
-    }))
+    let releases: Vec<GithubRelease> = resp.json().await.context("Parse GitHub releases JSON")?;
+    Ok(select_update(releases, CURRENT_VERSION, asset_name))
 }
 
 pub async fn download_and_install(update: &AvailableUpdate, start_hidden: bool) -> Result<()> {
@@ -490,5 +507,62 @@ mod tests {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(err.contains("Move TinCan to Applications"), "{err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod release_selection_tests {
+    use super::*;
+
+    fn make_release(tag: &str, assets: &[&str]) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag.to_string(),
+            body: String::new(),
+            draft: false,
+            prerelease: false,
+            assets: assets
+                .iter()
+                .map(|name| GithubAsset {
+                    name: (*name).to_string(),
+                    browser_download_url: format!("https://example.test/{tag}/{name}"),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn falls_back_to_newest_release_with_matching_platform_asset() {
+        let releases = vec![
+            make_release("v0.3.1", &["TinCan-Linux-x86_64.tar.gz", "TinCan-Windows-x86_64.exe"]),
+            make_release(
+                "v0.3.0",
+                &[
+                    "TinCan-Linux-x86_64.tar.gz",
+                    "TinCan-Windows-x86_64.exe",
+                    "TinCan-macOS-AppleSilicon.dmg",
+                ],
+            ),
+        ];
+
+        match select_update(releases, "0.2.2", "TinCan-macOS-AppleSilicon.dmg") {
+            UpdateCheck::Available(u) => {
+                assert_eq!(u.version, "v0.3.0");
+                assert_eq!(u.asset_name, "TinCan-macOS-AppleSilicon.dmg");
+            }
+            UpdateCheck::UpToDate => panic!("expected v0.3.0 macOS update to be selected"),
+        }
+    }
+
+    #[test]
+    fn reports_up_to_date_when_newer_release_lacks_platform_asset() {
+        let releases = vec![
+            make_release("v0.3.1", &["TinCan-Linux-x86_64.tar.gz"]),
+            make_release("v0.3.0", &["TinCan-macOS-AppleSilicon.dmg"]),
+        ];
+
+        assert!(matches!(
+            select_update(releases, "0.3.0", "TinCan-macOS-AppleSilicon.dmg"),
+            UpdateCheck::UpToDate
+        ));
     }
 }

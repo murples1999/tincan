@@ -6,12 +6,13 @@ Two cans and a string, upgraded to WireGuard + ChaCha20-Poly1305.
 
 ## Features
 
-- **Automatic Tailscale detection** lets you choose a visible device directly for chats and groups. TinCan guides new users through installation and sign-in.
-- **Invitation links** can combine a TinCan chat or group code with a one-time Tailscale user invitation. No API key is required.
+- **Automatic Tailscale Detection & Guided Setup**: Discovers visible Tailnet devices (with device owner labels) for chats and groups, and guides new users through Tailscale installation, sign-in, and firewall / ShieldsUp onboarding.
+- **Invitation Links**: Combine a TinCan chat or group code with a one-time Tailscale user invitation. No API key is required.
 - **Direct Messages & Group Chats**: Pure peer-to-peer with a local SQLite history and automatic offline outbox — messages queue locally if a friend is offline and deliver automatically as soon as they reconnect.
+- **Inline Images, Animated GIFs & Rich Formatting**: Images (PNG, JPG, WebP) and animated GIFs under 25 MB auto-download and render inline in chat bubbles, with **Ctrl+V** clipboard image paste, an emoji picker, Markdown/code formatting, and system monospace rendering for code blocks and ASCII art.
 - **Unlimited File Size Sharing (Per-Recipient Opt-In)**: Share files of any size (MB, GB, TB). TinCan announces a file offer without uploading anything; every recipient in a DM or Group Chat independently chooses **Download** or **Decline**. Accepted files stream directly peer-to-peer in 256 KiB chunks straight to disk with constant RAM usage, resume/cancel support, and full BLAKE3 integrity verification.
 - **Double End-to-End Encryption**: All traffic travels inside Tailscale's WireGuard tunnel (hiding content from ISPs and intermediaries) **and** is additionally encrypted at the app layer with an Ed25519-authenticated ephemeral X25519 handshake + ChaCha20-Poly1305 AEAD.
-- **Cross-Platform Native Desktop UI**: Runs on **Linux, macOS, and Windows** from a single Rust + Slint codebase with an iMessage-inspired dark/light interface.
+- **Cross-Platform Native Desktop App**: Runs on **Linux, macOS, and Windows** from a single Rust + Slint codebase with an iMessage-inspired dark/light interface, optional **Launch at Login** (minimized to tray), and a built-in **Auto-Updater** with silent tray relaunch and What's New release notes.
 
 ## Connecting with friends
 
