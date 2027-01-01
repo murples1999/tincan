@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod groups;
 mod invitations;
 mod links;
@@ -166,6 +167,9 @@ fn main() -> anyhow::Result<()> {
     ui.set_download_dir(initial_profile.download_dir.clone().into());
     ui.set_tailscale_install_cmd(recommended_install_command().into());
     apply_settings_to_ui(&ui, &initial_settings);
+    if profile_override.is_none() {
+        autostart::sync_autostart(initial_settings.launch_at_startup);
+    }
     apply_tailscale_to_ui(&ui, &initial_ts, &engine);
     update_tray_unread(&tray, &engine, &app_state);
 
@@ -931,12 +935,14 @@ fn main() -> anyhow::Result<()> {
         let app_state = app_state.clone();
         let tray = tray.clone();
         let rt = rt.clone();
+        let profile_is_default = profile_override.is_none();
         ui.on_save_settings(
             move |close_to_tray,
                   tray_unread_badge,
                   desktop_notifications,
                   notification_previews,
-                  dark_mode| {
+                  dark_mode,
+                  launch_at_startup| {
                 let (current_zoom, last_seen) = {
                     let g = app_state.settings.lock().unwrap();
                     (g.zoom_percent, g.last_seen_version.clone())
@@ -949,8 +955,12 @@ fn main() -> anyhow::Result<()> {
                     dark_mode,
                     zoom_percent: current_zoom,
                     last_seen_version: last_seen,
+                    launch_at_startup,
                 };
                 *app_state.settings.lock().unwrap() = updated.clone();
+                if profile_is_default {
+                    autostart::sync_autostart(launch_at_startup);
+                }
                 if let Err(err) = engine.save_settings(&updated) {
                     show_toast(&ui_weak, &rt, format!("Failed to save settings: {}", err));
                 } else {
@@ -1244,6 +1254,7 @@ fn apply_settings_to_ui(ui: &MainWindow, s: &AppSettings) {
     ui.set_setting_tray_unread_badge(s.tray_unread_badge);
     ui.set_setting_desktop_notifications(s.desktop_notifications);
     ui.set_setting_notification_previews(s.notification_previews);
+    ui.set_setting_launch_at_startup(s.launch_at_startup);
     ui.set_setting_zoom_percent(s.zoom_percent as i32);
     ui.global::<Theme>().set_dark(s.dark_mode);
     ui.global::<Theme>().set_zoom(s.zoom_percent as f32 / 100.0);

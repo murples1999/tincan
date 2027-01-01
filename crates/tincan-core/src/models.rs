@@ -23,6 +23,12 @@ pub struct AppSettings {
     pub zoom_percent: u32,
     #[serde(default)]
     pub last_seen_version: String,
+    #[serde(default = "default_true")]
+    pub launch_at_startup: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -35,6 +41,7 @@ impl Default for AppSettings {
             dark_mode: true,
             zoom_percent: 100,
             last_seen_version: String::new(),
+            launch_at_startup: true,
         }
     }
 }

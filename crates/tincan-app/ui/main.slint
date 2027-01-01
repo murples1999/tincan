@@ -32,6 +32,7 @@ export component MainWindow inherits Window {
     in-out property <bool> setting-tray-unread-badge: true;
     in-out property <bool> setting-desktop-notifications: true;
     in-out property <bool> setting-notification-previews: true;
+    in-out property <bool> setting-launch-at-startup: true;
     in-out property <int> setting-zoom-percent: 100;
     in-out property <string> tailscale-status-kind: "checking";
     in-out property <string> tailscale-summary: "Checking Tailscale…";
@@ -40,7 +41,7 @@ export component MainWindow inherits Window {
     in-out property <string> tailscale-details: "";
     in-out property <bool> network-shields-up: false;
     in-out property <bool> network-firewall-check: false;
-    in-out property <string> app-version: "0.3.0";
+    in-out property <string> app-version: "0.3.1";
     in-out property <string> update-status: "Auto-updates enabled";
     in-out property <bool> update-checking: false;
     in-out property <[MdBlockItem]> whats-new-blocks: [];
@@ -126,7 +127,7 @@ export component MainWindow inherits Window {
     callback create-group(string);
     callback toggle-peer-selected(int);
     callback save-username(string);
-    callback save-settings(bool, bool, bool, bool, bool);
+    callback save-settings(bool, bool, bool, bool, bool, bool);
     callback adjust-zoom(int); // +10, -10, or 0 to reset to 100%
     callback choose-download-dir();
     callback refresh-tailscale();
@@ -139,6 +140,7 @@ export component MainWindow inherits Window {
     private property <bool> badge;
     private property <bool> notify;
     private property <bool> previews;
+    private property <bool> autostart;
     private property <bool> dark;
     private property <int> settings-tab;
     private property <bool> connected: tailscale-status-kind == "connected";
@@ -193,6 +195,7 @@ export component MainWindow inherits Window {
         badge = setting-tray-unread-badge;
         notify = setting-desktop-notifications;
         previews = setting-notification-previews;
+        autostart = setting-launch-at-startup;
         dark = Theme.dark;
         settings-tab = 0;
         settings-username-input = username;
@@ -200,7 +203,8 @@ export component MainWindow inherits Window {
     }
     function persist() {
         save-settings(setting-close-to-tray, setting-tray-unread-badge,
-            setting-desktop-notifications, setting-notification-previews, Theme.dark);
+            setting-desktop-notifications, setting-notification-previews, Theme.dark,
+            setting-launch-at-startup);
     }
     function clear-search() {
         if (search-query != "") {
@@ -745,6 +749,7 @@ export component MainWindow inherits Window {
                     root.setting-tray-unread-badge = root.badge;
                     root.setting-desktop-notifications = root.notify;
                     root.setting-notification-previews = root.previews;
+                    root.setting-launch-at-startup = root.autostart;
                     Theme.dark = root.dark;
                     root.persist();
                     root.dismiss();
@@ -1200,7 +1205,8 @@ export component MainWindow inherits Window {
                             SwitchRow { label: "Desktop notifications"; checked <=> root.notify; }
                             SwitchRow { label: "Show message previews"; checked <=> root.previews; enabled: root.notify; }
                             Rule {}
-                            Section { text: "SYSTEM TRAY"; }
+                            Section { text: "SYSTEM TRAY & STARTUP"; }
+                            SwitchRow { label: "Start TinCan at login (minimized to tray)"; checked <=> root.autostart; }
                             SwitchRow { label: "Keep TinCan running when closed"; checked <=> root.close-in-tray; }
                             SwitchRow { label: "Show unread count on tray icon"; checked <=> root.badge; }
                         }

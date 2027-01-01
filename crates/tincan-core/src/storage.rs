@@ -114,7 +114,8 @@ impl Storage {
                 notification_previews INTEGER NOT NULL DEFAULT 1,
                 dark_mode INTEGER NOT NULL DEFAULT 1,
                 zoom_percent INTEGER NOT NULL DEFAULT 100,
-                last_seen_version TEXT NOT NULL DEFAULT ''
+                last_seen_version TEXT NOT NULL DEFAULT '',
+                launch_at_startup INTEGER NOT NULL DEFAULT 1
             );
             ",
         )?;
@@ -125,6 +126,10 @@ impl Storage {
         );
         let _ = conn.execute(
             "ALTER TABLE settings ADD COLUMN last_seen_version TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE settings ADD COLUMN launch_at_startup INTEGER NOT NULL DEFAULT 1",
             [],
         );
         Ok(())
@@ -200,7 +205,7 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let existing: Option<AppSettings> = conn
             .query_row(
-                "SELECT close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent, last_seen_version FROM settings WHERE id = 1",
+                "SELECT close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent, last_seen_version, launch_at_startup FROM settings WHERE id = 1",
                 [],
                 |row| {
                     Ok(AppSettings {
@@ -211,6 +216,7 @@ impl Storage {
                         dark_mode: row.get::<_, i64>(4)? != 0,
                         zoom_percent: (row.get::<_, i64>(5)? as u32).clamp(70, 160),
                         last_seen_version: row.get::<_, String>(6).unwrap_or_default(),
+                        launch_at_startup: row.get::<_, i64>(7).unwrap_or(1) != 0,
                     })
                 },
             )
@@ -220,8 +226,8 @@ impl Storage {
         }
         let defaults = AppSettings::default();
         conn.execute(
-            "INSERT INTO settings (id, close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent, last_seen_version)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO settings (id, close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent, last_seen_version, launch_at_startup)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 defaults.close_to_tray as i64,
                 defaults.tray_unread_badge as i64,
@@ -230,6 +236,7 @@ impl Storage {
                 defaults.dark_mode as i64,
                 defaults.zoom_percent as i64,
                 defaults.last_seen_version,
+                defaults.launch_at_startup as i64,
             ],
         )?;
         Ok(defaults)
@@ -239,8 +246,8 @@ impl Storage {
         let conn = self.conn.lock().unwrap();
         let zoom = s.zoom_percent.clamp(70, 160);
         conn.execute(
-            "INSERT INTO settings (id, close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent, last_seen_version)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO settings (id, close_to_tray, tray_unread_badge, desktop_notifications, notification_previews, dark_mode, zoom_percent, last_seen_version, launch_at_startup)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                close_to_tray = excluded.close_to_tray,
                tray_unread_badge = excluded.tray_unread_badge,
@@ -248,7 +255,8 @@ impl Storage {
                notification_previews = excluded.notification_previews,
                dark_mode = excluded.dark_mode,
                zoom_percent = excluded.zoom_percent,
-               last_seen_version = excluded.last_seen_version",
+               last_seen_version = excluded.last_seen_version,
+               launch_at_startup = excluded.launch_at_startup",
             params![
                 s.close_to_tray as i64,
                 s.tray_unread_badge as i64,
@@ -257,6 +265,7 @@ impl Storage {
                 s.dark_mode as i64,
                 zoom as i64,
                 s.last_seen_version,
+                s.launch_at_startup as i64,
             ],
         )?;
         Ok(())

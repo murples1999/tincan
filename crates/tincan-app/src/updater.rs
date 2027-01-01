@@ -39,7 +39,7 @@ struct GithubRelease {
 
 /// Built-in fallback release notes for the current version (used instantly before or without network).
 pub fn fallback_release_notes() -> &'static str {
-    "### Inline Images & Animated GIFs\n- Images (PNG, JPG, WebP) and animated GIFs now download automatically (up to 25 MB) and render right inside the chat bubbles!\n- Animated GIFs play smoothly inline, and clicking any image opens it in your system viewer.\n- Press **Ctrl+V** in the message box to paste screenshots or copied images directly into the chat."
+    "### Launch at Startup (Minimized to Tray)\n- TinCan now automatically starts collapsed in your system tray on login across **Linux** (`~/.config/autostart`), **Windows** (HKCU Run), and **macOS** (LaunchAgent).\n- You can toggle this anytime in **Settings → Notifications → Start TinCan at login**."
 }
 
 /// Fetches the release notes markdown for the currently running version from GitHub Releases.
