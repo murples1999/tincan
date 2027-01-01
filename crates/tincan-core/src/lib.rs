@@ -45,6 +45,12 @@ pub enum EngineEvent {
         preview: Option<String>,
         incoming: bool,
     },
+    FileOffered {
+        conversation_id: String,
+        transfer_id: String,
+        file_name: String,
+        file_size: u64,
+    },
     TransferUpdated {
         transfer_id: String,
         status: TransferStatus,

@@ -40,7 +40,7 @@ export component MainWindow inherits Window {
     in-out property <string> tailscale-details: "";
     in-out property <bool> network-shields-up: false;
     in-out property <bool> network-firewall-check: false;
-    in-out property <string> app-version: "0.2.2";
+    in-out property <string> app-version: "0.3.0";
     in-out property <string> update-status: "Auto-updates enabled";
     in-out property <bool> update-checking: false;
     in-out property <[MdBlockItem]> whats-new-blocks: [];
@@ -108,6 +108,8 @@ export component MainWindow inherits Window {
     callback decline-file(string);
     callback cancel-download(string);
     callback open-file-folder(string);
+    callback open-media-file(string);
+    callback paste-image();
     callback copy-text(string);
     callback copy-invite-message();
     callback open-tailscale-admin();
@@ -608,6 +610,7 @@ export component MainWindow inherits Window {
                                 decline-file(id) => { root.decline-file(id); }
                                 cancel-download(id) => { root.cancel-download(id); }
                                 open-file-folder(path) => { root.open-file-folder(path); }
+                                open-media-file(path) => { root.open-media-file(path); }
                                 copy(body) => { root.copy-text(body); }
                             }
                         }
@@ -638,6 +641,7 @@ export component MainWindow inherits Window {
                         draft <=> root.draft-text;
                         recipient: root.active-conversation-title;
                         attach => { root.pick-and-send-file(); }
+                        paste-image => { root.paste-image(); }
                         send(text) => { timeline.latest(); root.send-message(text); }
                     }
                 }

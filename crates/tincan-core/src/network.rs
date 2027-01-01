@@ -374,6 +374,7 @@ async fn handle_incoming(
                     bytes_transferred: 0,
                     error_message: None,
                 };
+                let tid_for_event = offer.transfer_id.clone();
                 let chat_msg = ChatMessage {
                     id: message_id.clone(),
                     conversation_id: conv_id.clone(),
@@ -386,12 +387,22 @@ async fn handle_incoming(
                     is_outgoing: false,
                 };
                 if ctx.storage.insert_message(&chat_msg)? {
-                    let preview = format!("📎 {}", file_name);
+                    let preview = if crate::models::is_inline_media(&file_name, file_size) {
+                        format!("Image: {}", file_name)
+                    } else {
+                        format!("📎 {}", file_name)
+                    };
                     let _ = ctx.storage.increment_unread(&conv_id, &preview, timestamp);
+                    let _ = ctx.event_tx.send(EngineEvent::FileOffered {
+                        conversation_id: conv_id.clone(),
+                        transfer_id: tid_for_event,
+                        file_name: file_name.clone(),
+                        file_size,
+                    });
                     let _ = ctx.event_tx.send(EngineEvent::MessageReceived {
                         conversation_id: conv_id,
                         sender_name: Some(remote_hello.display_name.clone()),
-                        preview: Some(format!("Shared file: {}", file_name)),
+                        preview: Some(preview),
                         incoming: true,
                     });
                     let _ = ctx.event_tx.send(EngineEvent::ConversationsUpdated);

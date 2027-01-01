@@ -39,7 +39,7 @@ struct GithubRelease {
 
 /// Built-in fallback release notes for the current version (used instantly before or without network).
 pub fn fallback_release_notes() -> &'static str {
-    "### Silent Background Auto-Updates\n- TinCan now stays hidden in the system tray if an automatic update installs while minimized — no unexpected window pop-ups on Windows, macOS, or Linux.\n\n### What's New Screen\n- Displays the latest release notes once after each update (and stays dismissed until the next version). You can also reopen it anytime in Settings → Network.\n\n### Recent Improvements\n- Windows notifications now show **TinCan** instead of Windows PowerShell.\n- Auto-detected system monospace font for code blocks and ASCII art, plus live monospace preview while typing."
+    "### Inline Images & Animated GIFs\n- Images (PNG, JPG, WebP) and animated GIFs now download automatically (up to 25 MB) and render right inside the chat bubbles!\n- Animated GIFs play smoothly inline, and clicking any image opens it in your system viewer.\n- Press **Ctrl+V** in the message box to paste screenshots or copied images directly into the chat."
 }
 
 /// Fetches the release notes markdown for the currently running version from GitHub Releases.

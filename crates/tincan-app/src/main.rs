@@ -4,6 +4,7 @@ mod groups;
 mod invitations;
 mod links;
 mod markdown;
+mod media;
 mod onboarding;
 mod tray;
 mod updater;
@@ -18,6 +19,7 @@ use directories::{ProjectDirs, UserDirs};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use tincan_core::models::{
     AppSettings, ChatMessage, ConversationKind, DeliveryStatus, TransferStatus, format_bytes,
+    is_inline_media,
 };
 use tincan_core::tailscale::{
     TailscaleState, detect_network_health, fix_firewall, fix_shields_up, launch_automated_install,
@@ -30,12 +32,18 @@ use tray::{TrayAction, TrayHandle, send_desktop_notification};
 
 slint::include_modules!();
 
+thread_local! {
+    static MEDIA_CACHE: std::cell::RefCell<media::MediaCache> =
+        std::cell::RefCell::new(media::MediaCache::default());
+}
+
 struct AppState {
     active_conv_id: Mutex<String>,
     search_query: Mutex<String>,
     selected_peer_ids: Mutex<Vec<String>>,
     settings: Mutex<AppSettings>,
     window_visible: AtomicBool,
+    anim_start: std::time::Instant,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -95,6 +103,7 @@ fn main() -> anyhow::Result<()> {
         selected_peer_ids: Mutex::new(Vec::new()),
         settings: Mutex::new(initial_settings.clone()),
         window_visible: AtomicBool::new(true),
+        anim_start: std::time::Instant::now(),
     });
 
     let ui = MainWindow::new()?;
@@ -275,6 +284,19 @@ fn main() -> anyhow::Result<()> {
                             }
                         });
                     }
+                    Ok(EngineEvent::FileOffered {
+                        transfer_id,
+                        file_name,
+                        file_size,
+                        ..
+                    }) => {
+                        if is_inline_media(&file_name, file_size) {
+                            let eng = engine.clone();
+                            rt_bg.spawn(async move {
+                                let _ = eng.download_file(&transfer_id).await;
+                            });
+                        }
+                    }
                     Ok(EngineEvent::TransferUpdated { .. }) => {
                         let weak = ui_weak.clone();
                         let engine = engine.clone();
@@ -445,6 +467,49 @@ fn main() -> anyhow::Result<()> {
             if let Err(err) = open_folder_in_os(&dir) {
                 show_toast(&ui_weak, &rt, format!("Could not open folder: {}", err));
             }
+        });
+    }
+
+    // Open inline image/GIF directly in the OS viewer
+    {
+        let ui_weak = ui_weak.clone();
+        let rt = rt.clone();
+        ui.on_open_media_file(move |path_str| {
+            let p = PathBuf::from(path_str.to_string());
+            if let Err(err) = open_folder_in_os(&p) {
+                show_toast(&ui_weak, &rt, format!("Could not open image: {}", err));
+            }
+        });
+    }
+
+    // Paste image from clipboard (Ctrl+V / Cmd+V in composer)
+    {
+        let ui_weak = ui_weak.clone();
+        let engine = engine.clone();
+        let app_state = app_state.clone();
+        let rt = rt.clone();
+        let media_dir = data.join("media");
+        ui.on_paste_image(move || {
+            let conv_id = app_state.active_conv_id.lock().unwrap().clone();
+            if conv_id.is_empty() {
+                return;
+            }
+            let engine = engine.clone();
+            let weak = ui_weak.clone();
+            let rt_toast = rt.clone();
+            let dir = media_dir.clone();
+            rt.spawn(async move {
+                let maybe_path = tokio::task::spawn_blocking(move || media::save_clipboard_image(&dir))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(path) = maybe_path {
+                    match engine.offer_file(&conv_id, path).await {
+                        Ok(_) => show_toast(&weak, &rt_toast, "Sent clipboard image".into()),
+                        Err(err) => show_toast(&weak, &rt_toast, format!("Image send failed: {}", err)),
+                    }
+                }
+            });
         });
     }
 
@@ -1043,6 +1108,54 @@ fn main() -> anyhow::Result<()> {
         timer
     };
 
+    // Lightweight GIF animation timer (only updates rows marked media_animated == true)
+    let _gif_timer = {
+        let timer = slint::Timer::default();
+        let gif_weak = ui_weak.clone();
+        let gif_state = app_state.clone();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(60),
+            move || {
+                let Some(ui) = gif_weak.upgrade() else { return };
+                if !gif_state.window_visible.load(Ordering::Relaxed) {
+                    return;
+                }
+                let model = ui.get_messages();
+                let count = model.row_count();
+                let mut any_anim = false;
+                for i in 0..count {
+                    if let Some(row) = model.row_data(i) {
+                        if row.media_animated {
+                            any_anim = true;
+                            break;
+                        }
+                    }
+                }
+                if !any_anim {
+                    return;
+                }
+                let elapsed = gif_state.anim_start.elapsed().as_millis() as u64;
+                MEDIA_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    for i in 0..count {
+                        if let Some(mut row) = model.row_data(i) {
+                            if row.media_animated && !row.file_local_path.is_empty() {
+                                if let Some((img, _, _, _)) =
+                                    cache.get_or_load(row.file_local_path.as_str()).frame_at(elapsed)
+                                {
+                                    row.media_image = img;
+                                    model.set_row_data(i, row);
+                                }
+                            }
+                        }
+                    }
+                });
+            },
+        );
+        timer
+    };
+
     // Run Slint event loop (stays alive when hidden to tray until explicitly quit!)
     let start_hidden = std::env::args().any(|a| a == "--start-hidden");
     // On macOS the icon is only created once the event loop runs, so check it from there.
@@ -1430,11 +1543,17 @@ fn refresh_active_messages_ui(ui: &MainWindow, engine: &TinCanEngine, state: &Ap
         return;
     }
     let msgs = engine.list_messages(&active_id).unwrap_or_default();
-    let items: Vec<MessageItem> = msgs.into_iter().map(chat_msg_to_ui).collect();
+    let elapsed = state.anim_start.elapsed().as_millis() as u64;
+    let items: Vec<MessageItem> = MEDIA_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        msgs.into_iter()
+            .map(|m| chat_msg_to_ui(m, &mut cache, elapsed))
+            .collect()
+    });
     ui.set_messages(ModelRc::from(Rc::new(VecModel::from(items))));
 }
 
-fn chat_msg_to_ui(m: ChatMessage) -> MessageItem {
+fn chat_msg_to_ui(m: ChatMessage, media_cache: &mut media::MediaCache, elapsed_ms: u64) -> MessageItem {
     let delivery = match m.delivery {
         DeliveryStatus::Queued => "Queued",
         DeliveryStatus::Sent => "Sent",
@@ -1472,6 +1591,36 @@ fn chat_msg_to_ui(m: ChatMessage) -> MessageItem {
         } else {
             (offer.bytes_transferred as f64 / offer.file_size as f64).clamp(0.0, 1.0) as f32
         };
+
+        let inline = is_inline_media(&offer.file_name, offer.file_size);
+        let local_path_str = offer.local_path.unwrap_or_default();
+        let (has_media, media_image, media_width, media_height, media_animated, media_loading) =
+            if inline {
+                if !local_path_str.is_empty()
+                    && matches!(
+                        offer.status,
+                        TransferStatus::Hosting | TransferStatus::Completed
+                    )
+                {
+                    if let Some((img, w, h, anim)) =
+                        media_cache.get_or_load(&local_path_str).frame_at(elapsed_ms)
+                    {
+                        (true, img, w, h, anim, false)
+                    } else {
+                        (false, slint::Image::default(), 0.0, 0.0, false, false)
+                    }
+                } else if matches!(
+                    offer.status,
+                    TransferStatus::Available | TransferStatus::Downloading
+                ) {
+                    (false, slint::Image::default(), 0.0, 0.0, false, true)
+                } else {
+                    (false, slint::Image::default(), 0.0, 0.0, false, false)
+                }
+            } else {
+                (false, slint::Image::default(), 0.0, 0.0, false, false)
+            };
+
         MessageItem {
             id: m.id.into(),
             sender_name: m.sender_name.into(),
@@ -1486,8 +1635,14 @@ fn chat_msg_to_ui(m: ChatMessage) -> MessageItem {
             file_size_str: format_bytes(offer.file_size).into(),
             file_status: status_str.into(),
             file_progress: progress,
-            file_local_path: offer.local_path.unwrap_or_default().into(),
+            file_local_path: local_path_str.into(),
             file_error: offer.error_message.unwrap_or_default().into(),
+            has_media,
+            media_image,
+            media_width,
+            media_height,
+            media_animated,
+            media_loading,
         }
     } else {
         MessageItem {
@@ -1506,6 +1661,12 @@ fn chat_msg_to_ui(m: ChatMessage) -> MessageItem {
             file_progress: 0.0,
             file_local_path: SharedString::default(),
             file_error: SharedString::default(),
+            has_media: false,
+            media_image: slint::Image::default(),
+            media_width: 0.0,
+            media_height: 0.0,
+            media_animated: false,
+            media_loading: false,
         }
     }
 }

@@ -140,6 +140,21 @@ pub struct OutboxEntry {
     pub created_at: DateTime<Utc>,
 }
 
+pub const MAX_INLINE_MEDIA_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB auto-preview limit
+
+/// Returns true if a file should automatically download and render inline as an image or GIF.
+pub fn is_inline_media(file_name: &str, file_size: u64) -> bool {
+    if file_size == 0 || file_size > MAX_INLINE_MEDIA_BYTES {
+        return false;
+    }
+    let ext = file_name
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     let mut size = bytes as f64;

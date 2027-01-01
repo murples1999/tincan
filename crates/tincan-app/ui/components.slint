@@ -37,6 +37,12 @@ export struct MessageItem {
     file-progress: float,
     file-local-path: string,
     file-error: string,
+    has-media: bool,
+    media-image: image,
+    media-width: length,
+    media-height: length,
+    media-animated: bool,
+    media-loading: bool,
 }
 
 export struct PeerItem {
@@ -548,9 +554,11 @@ export component MessageBubble inherits VerticalLayout {
     callback decline-file(string);
     callback cancel-download(string);
     callback open-file-folder(string);
+    callback open-media-file(string);
     callback copy(string);
 
     private property <bool> sent: msg.is-outgoing;
+    private property <bool> show-file-card: root.msg.has-file && !root.msg.has-media && !root.msg.media-loading;
     spacing: 4px;
     if show-sender && !sent: Label {
         color: Theme.accent;
@@ -560,21 +568,67 @@ export component MessageBubble inherits VerticalLayout {
     HorizontalLayout {
         alignment: root.sent ? end : start;
         bubble := Rectangle {
-            min-width: root.msg.has-file ? min(298px * Theme.zoom, root.width) : 0px;
-            max-width: root.msg.has-file ? min(298px * Theme.zoom, root.width) :
+            min-width: root.show-file-card ? min(298px * Theme.zoom, root.width) : 0px;
+            max-width: root.show-file-card ? min(298px * Theme.zoom, root.width) :
                 min(580px * Theme.zoom, root.width * (root.width < 600px ? 0.94 : 0.8));
             border-radius: 16px;
             border-bottom-left-radius: root.sent ? 16px : 5px;
             border-bottom-right-radius: root.sent ? 5px : 16px;
             background: root.sent ? Theme.outgoing : Theme.incoming;
             VerticalLayout {
-                padding-left: 15px * Theme.scale;
+                padding-left: root.msg.has-media ? 6px : (15px * Theme.scale);
                 padding-right: self.padding-left;
-                padding-top: root.msg.has-file ? 13px : 11px;
+                padding-top: root.msg.has-media ? 6px : (root.show-file-card ? 13px : 11px);
                 padding-bottom: self.padding-top;
                 spacing: 7px;
                 for blk in root.msg.blocks: MarkdownBlock { block: blk; }
-                if root.msg.has-file: FileCard {
+
+                // Inline Image or Animated GIF
+                if root.msg.has-media: Rectangle {
+                    width: min(root.msg.media-width * Theme.scale, 360px * Theme.scale);
+                    height: min(root.msg.media-height * Theme.scale, 340px * Theme.scale);
+                    border-radius: 12px;
+                    clip: true;
+                    background: Theme.code;
+
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.msg.media-image;
+                        image-fit: contain;
+                    }
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-media-file(root.msg.file-local-path); }
+                    }
+
+                    ContextMenuArea {
+                        Menu {
+                            MenuItem {
+                                title: "Open image";
+                                activated => { root.open-media-file(root.msg.file-local-path); }
+                            }
+                            MenuItem {
+                                title: "Show in folder";
+                                activated => { root.open-file-folder(root.msg.file-local-path); }
+                            }
+                        }
+                    }
+                }
+
+                // Inline media loading state (auto-downloading)
+                if root.msg.media-loading: HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Loading " + root.msg.file-name + "… " + round(root.msg.file-progress * 100) + "%";
+                        color: Theme.secondary;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.show-file-card: FileCard {
                     msg: root.msg;
                     download => { root.download-file(root.msg.transfer-id); }
                     decline => { root.decline-file(root.msg.transfer-id); }
@@ -625,6 +679,7 @@ export component Composer inherits Rectangle {
     in property <string> recipient;
     callback send(string);
     callback attach();
+    callback paste-image();
     forward-focus: edit;
     private property <bool> ready: Theme.has-content(draft);
     private property <bool> emoji-open: false;
@@ -773,6 +828,10 @@ export component Composer inherits Rectangle {
                     if (e.text == Key.Return && !e.modifiers.shift) {
                         root.submit();
                         return accept;
+                    }
+                    if ((e.modifiers.control || e.modifiers.meta) && (e.text == "v" || e.text == "V")) {
+                        root.paste-image();
+                        return reject;
                     }
                     return reject;
                 }

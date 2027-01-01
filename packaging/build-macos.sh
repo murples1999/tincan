@@ -47,9 +47,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>dev.tincan.TinCan</string>
     <key>CFBundleVersion</key>
-    <string>0.2.2</string>
+    <string>0.3.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.2</string>
+    <string>0.3.0</string>
     <key>CFBundleExecutable</key>
     <string>tincan</string>
     <key>CFBundleIconFile</key>
