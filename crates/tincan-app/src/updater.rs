@@ -39,7 +39,7 @@ struct GithubRelease {
 
 /// Built-in fallback release notes for the current version (used instantly before or without network).
 pub fn fallback_release_notes() -> &'static str {
-    "### Launch at Startup (Minimized to Tray)\n- TinCan now automatically starts collapsed in your system tray on login across **Linux** (`~/.config/autostart`), **Windows** (HKCU Run), and **macOS** (LaunchAgent).\n- You can toggle this anytime in **Settings → Notifications → Start TinCan at login**."
+    "### Auto-Updater & macOS Login Reliability\n- **Smarter cross-platform auto-updater:** TinCan now checks recent releases and selects the newest release that includes a build for your operating system, so staggered platform builds never cause update errors.\n- **macOS login-item relaunch fix:** Updated the macOS LaunchAgent (`AbandonProcessGroup`) so TinCan reliably reopens after auto-updating when started at login."
 }
 
 /// Fetches the release notes markdown for the currently running version from GitHub Releases.
